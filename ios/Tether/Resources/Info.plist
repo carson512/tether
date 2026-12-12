@@ -66,6 +66,8 @@
 		<string>audio</string>
 		<string>voip</string>
 	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Tether uses your local Wi-Fi or hotspot connection to carry low-latency call audio between your phones.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiredDeviceCapabilities</key>

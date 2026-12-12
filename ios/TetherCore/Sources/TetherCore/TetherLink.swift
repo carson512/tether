@@ -66,6 +66,14 @@ public final class TetherLink: NSObject {
     /// When bytes last arrived from the Android phone (a wake checks that the session still answers).
     private var lastReceivedAt = Date.distantPast
     private var keys: SessionKeys?
+    private lazy var wifiAudio = WifiAudioTransport(
+        queue: queue,
+        onAudio: { [weak self] frame in
+            guard let self else { return }
+            self.delegate?.link(self, didReceiveAudio: frame)
+        },
+        log: { [weak self] msg in self?.log(msg) }
+    )
     /// Request ids, taken from any thread without waiting for the link queue (`send` is called from the main thread,
     /// and a `queue.sync` there waited behind whatever the link queue was doing, e.g. a big sync page).
     private let ids = RequestIds()
@@ -147,6 +155,7 @@ public final class TetherLink: NSObject {
     public func sendAudio(_ frame: AudioFrame) {
         queue.async {
             guard self.state.isConnected, let session = self.session else { return }
+            if self.wifiAudio.sendAudio(frame) { return }
             // Drop-late: if the transport is backed up by more than ~100 ms of audio, skip this frame.
             if self.outBuffer.count > 4096 || self.audioBacklog > 5 { return }
             guard let r = try? session.seal(channel: Proto.channelAudio, frame.encoded()) else { return }
@@ -286,6 +295,7 @@ public final class TetherLink: NSObject {
             i?.close(); o?.close()
         }
         channel = nil
+        wifiAudio.stop()
         session = nil
         handshake = nil
         keys = nil
@@ -555,6 +565,9 @@ public final class TetherLink: NSObject {
                 // Our own keep-alive ping came back: the link's control round trip (call statistics).
                 let now = Int64(Date().timeIntervalSince1970 * 1000)
                 if now >= b.ts && now - b.ts < 30_000 { lastRoundTripMs = Int(now - b.ts) }
+            } else if h.t == WifiAudioTransport.offerType {
+                if let offer = try? Control.body(WifiOfferBody.self, from: payload) { wifiAudio.configure(offer) }
+                return
             }
             delegate?.link(self, didReceive: h, data: payload)
         case Proto.channelAudio:

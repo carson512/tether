@@ -100,6 +100,11 @@ class Hub(private val app: TetherApp) : ConnectionListener {
     private val smsRequestIds = java.util.concurrent.atomic.AtomicInteger(System.nanoTime().toInt() ushr 1)
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     val audio = AudioSession()
+    private val wifiAudio = WifiAudioChannel(
+        app,
+        onUplinkAudio = { payload -> if (audio.running && audio.target != null) audio.onUplink(payload) },
+        onOfferChanged = { offer -> targets(real = true).forEach { if (!it.transport.dry) it.send(offer) } },
+    )
     /** What each client decodes, kept across its links (ClientCodecs: a reconnect before the sync must not drop Opus). */
     private val clientCodecs = ClientCodecs()
     private fun peerHex(c: Connection): String? = c.peerKey?.joinToString("") { "%02x".format(it) }
@@ -205,6 +210,7 @@ class Hub(private val app: TetherApp) : ConnectionListener {
         audioCtl.execute { runCatching { audio.restoreVolume() } }
         // Follow the hotspot / Bluetooth PAN coming and going (the proxy and its PAC answer there only).
         work.scheduleWithFixedDelay({ runCatching { share.refresh() }; runCatching { LinkService.running?.peripheral?.ensureAdvertising() } }, 2, 10, TimeUnit.SECONDS)
+        runCatching { wifiAudio.start() }.onFailure { Log.w(TAG, "wifi audio start failed: ${it.message}") }
         // JIT-compile the Opus encoder/decoder now: cold, the first seconds of a call cost 3-4× more per frame.
         Thread({ runCatching { OpusCodec().apply { repeat(300) { i -> encode(ShortArray(320) { ((it * 37 + i) % 2000 - 1000).toShort() }).forEach { f -> decode(f) } } } } }, "opus-warmup")
             .apply { priority = Thread.MIN_PRIORITY }.start()
@@ -273,6 +279,7 @@ class Hub(private val app: TetherApp) : ConnectionListener {
         // A client paired just now has no kind yet (iPhone or Android phone): it says so in its first sync.
         if (newlyPaired) kindPending.add(c) else holdLeFor(c)
         ext(c)
+        if (!c.transport.dry) wifiAudio.buildFreshOffer()?.let { c.send(it) }
         // The reconnected owner of a call keeps its fast link from the start (no "balanced" before audio control re-picks it).
         LinkService.running?.peripheral?.tune(c.transport.address, high = audio.target === c || audio.announcedOwner() === c)
         audioCtl.execute { audio.reconcile() }
@@ -1604,7 +1611,8 @@ class Hub(private val app: TetherApp) : ConnectionListener {
                     for (f in frames) {
                         val sq = seq++ and 0xffff
                         sentAt[sq and 1023] = t0
-                        cc.sendAudio(AudioFrame(kk.id, sq, f).encoded())
+                        val encoded = AudioFrame(kk.id, sq, f).encoded()
+                        if (!wifiAudio.sendAudio(encoded)) cc.sendAudio(encoded)
                     }
                 }
             }
