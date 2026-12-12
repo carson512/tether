@@ -105,6 +105,17 @@ class Hub(private val app: TetherApp) : ConnectionListener {
         onUplinkAudio = { payload -> if (audio.running && audio.target != null) audio.onUplink(payload) },
         onOfferChanged = { offer -> targets(real = true).forEach { if (!it.transport.dry) it.send(offer) } },
     )
+
+    /** 供界面展示当前音频通道模式（Wi-Fi UDP / BLE L2CAP / BLE GATT）与实时丢帧/抖动指标。 */
+    fun audioLinkSummary(conn: Connection): String {
+        val mode = if (wifiAudio.isActive) "Wi-Fi UDP" else "BLE ${conn.transport.label.uppercase()}"
+        if (!audio.running) {
+            return if (wifiAudio.isActive) "$mode 就绪" else "${conn.transport.label.uppercase()} · Wi-Fi 待探测"
+        }
+        val upTotal = audio.upFrames + audio.upLost
+        val jitterMs = audio.upSpacing.jitterMs
+        return "通话中 · $mode · 抖动 ${"%.1f".format(jitterMs)}ms · 上行丢包 ${audio.upLost}/$upTotal"
+    }
     /** What each client decodes, kept across its links (ClientCodecs: a reconnect before the sync must not drop Opus). */
     private val clientCodecs = ClientCodecs()
     private fun peerHex(c: Connection): String? = c.peerKey?.joinToString("") { "%02x".format(it) }

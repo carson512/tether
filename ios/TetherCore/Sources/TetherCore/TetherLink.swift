@@ -91,6 +91,20 @@ public final class TetherLink: NSObject {
     private var audioBacklog = 0
     /// Round trip of the last keep-alive ping over the link, in ms (nil until one came back).
     public private(set) var lastRoundTripMs: Int?
+    /// Current audio transport mode label for display.
+    public var audioTransportLabel: String {
+        if wifiAudio.isActive { return "Wi-Fi UDP" }
+        switch transport {
+        case "l2cap": return "BLE L2CAP"
+        case "gatt": return "BLE GATT"
+        default: return transport.uppercased()
+        }
+    }
+    public var isWifiAudioActive: Bool { wifiAudio.isActive }
+    /// Round trip of the active audio channel (Wi-Fi UDP probe RTT when active, otherwise BLE ping RTT).
+    public var audioRoundTripMs: Int? {
+        wifiAudio.isActive ? (wifiAudio.lastRoundTripMs ?? lastRoundTripMs) : lastRoundTripMs
+    }
     /// Measures the round trip now (call start), without waiting for the 25 s keep-alive.
     public func measureRoundTrip() { queue.async { if self.session != nil { self.sendNow(MsgType.ping, PingBody(ts: Int64(Date().timeIntervalSince1970 * 1000))) } } }
 
@@ -474,7 +488,17 @@ public final class TetherLink: NSObject {
         lastReceivedAt = Date()
         reader.append(data)
         do {
-            while let r = try reader.next() { try handle(r) }
+            while let r = try reader.next() {
+                do {
+                    try handle(r)
+                } catch {
+                    let ctr: String = r.body.count >= 8
+                        ? String(r.body.prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) })
+                        : "?"
+                    log("rx error ctr=\(ctr) kind=\(r.kind) len=\(r.body.count) pending=\(reader.pendingBytes) recent=[\(recentRxRecords.joined(separator: ", "))]")
+                    throw error
+                }
+            }
         } catch {
             failAndRetry("protocol error: \(error)")
             return
@@ -486,6 +510,7 @@ public final class TetherLink: NSObject {
     /// When the current session started (link statistics) and since when a record has been half received.
     private var sessionSince: Date?
     private var partialSince: Date?
+    private var recentRxRecords: [String] = []
 
     private func handle(_ r: Record) throws {
         if let hs = handshake, session == nil {
@@ -556,9 +581,12 @@ public final class TetherLink: NSObject {
             return
         }
         let (ch, payload) = try session.open(r)
+        let rxCtr = r.body.prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
         switch ch {
         case Proto.channelControl:
             let h = try Control.header(payload)
+            recentRxRecords.append("\(rxCtr):\(h.t)(\(r.body.count))")
+            if recentRxRecords.count > 16 { recentRxRecords.removeFirst() }
             if h.t == MsgType.ping {
                 if let b = try? Control.body(PingBody.self, from: payload) { sendNow(MsgType.pong, b, re: h.id) }
             } else if h.t == MsgType.pong, let b = try? Control.body(PingBody.self, from: payload) {
@@ -571,6 +599,8 @@ public final class TetherLink: NSObject {
             }
             delegate?.link(self, didReceive: h, data: payload)
         case Proto.channelAudio:
+            recentRxRecords.append("\(rxCtr):audio(\(r.body.count))")
+            if recentRxRecords.count > 16 { recentRxRecords.removeFirst() }
             if let f = AudioFrame.parse(payload) { delegate?.link(self, didReceiveAudio: f) }
         default:
             break

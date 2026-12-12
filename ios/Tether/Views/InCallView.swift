@@ -101,6 +101,21 @@ struct InCallView: View {
                 .font(.system(size: 17))
                 .opacity(0.75)
                 .accessibilityIdentifier("incall.status")
+            if call.state != "ended", let live = model.liveAudioLink {
+                let rttText = live.rttMs.map { "\($0) ms" } ?? "缓冲 \(live.playoutMs) ms"
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(live.isWifi ? Color.green : Color.orange)
+                        .frame(width: 7, height: 7)
+                    Text("\(live.mode) · 延时 \(rttText) · 丢包 \(live.lost)/\(live.received)")
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.88))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(.white.opacity(0.12), in: Capsule())
+                .accessibilityIdentifier("incall.linkStats")
+            }
             if CallAudioNotice.forCall(state: call.state, helper: model.status?.helper) == .needsWifi {
                 // The Android phone's audio helper is down and cannot start without Wi-Fi: the call has no audio at all.
                 Label("No call audio: turn on Wi-Fi on the Android phone for a moment.", systemImage: "speaker.slash.fill")

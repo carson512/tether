@@ -61,7 +61,13 @@ class L2capTransport(private val socket: BluetoothSocket) : Transport {
     override fun write(bytes: ByteArray) {
         if (closed) throw IOException("closed")
         synchronized(out) {
-            out.write(bytes)
+            // ZTE / Unisoc L2CAP CoC silently drops single writes > ~1 KB; chunk writes to stay safe.
+            var offset = 0
+            while (offset < bytes.size) {
+                val n = minOf(L2CAP_WRITE_CHUNK, bytes.size - offset)
+                out.write(bytes, offset, n)
+                offset += n
+            }
             out.flush()
         }
     }
@@ -72,7 +78,10 @@ class L2capTransport(private val socket: BluetoothSocket) : Transport {
         runCatching { socket.close() }
     }
 
-    companion object { const val TAG = "Tether" }
+    companion object {
+        const val TAG = "Tether"
+        private const val L2CAP_WRITE_CHUNK = 512
+    }
 }
 
 /**

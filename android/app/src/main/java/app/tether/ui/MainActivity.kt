@@ -48,6 +48,25 @@ class MainActivity : Screen() {
     override fun onResume() {
         super.onResume()
         updater.maybeCheckDaily()
+        scheduleLiveRefresh()
+    }
+
+    override fun onPause() {
+        liveHandler.removeCallbacks(liveRefresh)
+        super.onPause()
+    }
+
+    private val liveHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val liveRefresh = object : Runnable {
+        override fun run() {
+            if (app.hub.audio.running) render()
+            liveHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    private fun scheduleLiveRefresh() {
+        liveHandler.removeCallbacks(liveRefresh)
+        liveHandler.postDelayed(liveRefresh, 1000L)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -181,7 +200,7 @@ class MainActivity : Screen() {
             else -> R.string.state_unpaired
         }), 16f, medium = true))
         texts.addView(muted(when {
-            linked -> getString(R.string.ui_linked_sub, names.ifEmpty { "–" }, conn!!.transport.label)
+            linked -> "${getString(R.string.ui_linked_sub, names.ifEmpty { "–" }, conn!!.transport.label)} · ${app.hub.audioLinkSummary(conn!!)}"
             app.keys.isPaired -> getString(R.string.ui_waiting_sub)
             else -> getString(R.string.ui_unpaired_sub)
         }))

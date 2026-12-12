@@ -24,6 +24,7 @@ public final class WifiAudioTransport: @unchecked Sendable {
     public static let offerType = "x.tether.wifi.offer"
     private static let probeChannel: UInt8 = 0x02
     private static let activeTimeout: TimeInterval = 5.0
+    public private(set) var lastRoundTripMs: Int?
 
     private let queue: DispatchQueue
     private let onAudio: (AudioFrame) -> Void
@@ -131,6 +132,7 @@ public final class WifiAudioTransport: @unchecked Sendable {
         probes.removeAll()
         activeConn?.cancel()
         activeConn = nil
+        lastRoundTripMs = nil
     }
 
     private func startProbes() {
@@ -141,8 +143,13 @@ public final class WifiAudioTransport: @unchecked Sendable {
             let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: .udp)
             conn.stateUpdateHandler = { [weak self, weak conn] st in
                 guard let self, let conn else { return }
-                if case .ready = st {
+                switch st {
+                case .ready:
                     self.sendProbe(over: conn)
+                case .failed(let err):
+                    self.log("wifi audio probe \(ip) failed: \(err)")
+                default:
+                    break
                 }
             }
             receiveLoop(on: conn)
@@ -153,7 +160,7 @@ public final class WifiAudioTransport: @unchecked Sendable {
     }
 
     private func sendProbe(over conn: NWConnection) {
-        var ts = UInt64(Date().timeIntervalSince1970 * 1000)
+        let ts = UInt64(Date().timeIntervalSince1970 * 1000)
         var payload = Data(capacity: 8)
         withUnsafeBytes(of: ts.bigEndian) { payload.append(contentsOf: $0) }
         _ = sendPacket(channel: Self.probeChannel, payload: payload, over: conn)
@@ -213,7 +220,13 @@ public final class WifiAudioTransport: @unchecked Sendable {
 
         let ch = plain[plain.startIndex]
         let payload = Data(plain.dropFirst())
-        if ch == Proto.channelAudio, let frame = AudioFrame.parse(payload) {
+        if ch == Self.probeChannel, payload.count == 8 {
+            let sent = payload.readBE64(at: 0)
+            let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+            if nowMs >= sent && nowMs - sent < 30_000 {
+                lastRoundTripMs = Int(nowMs - sent)
+            }
+        } else if ch == Proto.channelAudio, let frame = AudioFrame.parse(payload) {
             onAudio(frame)
         }
     }

@@ -149,6 +149,16 @@ final class AppModel {
     var remoteCalls: [CallInfo] = []
     /// Figures from the last call's audio (Link tab).
     var lastAudioStats: CallAudio.Stats?
+    /// Live transport/latency/loss snapshot during an active call (InCallView).
+    struct LiveAudioLink: Equatable {
+        var mode: String
+        var isWifi: Bool
+        var rttMs: Int?
+        var playoutMs: Int
+        var lost: Int
+        var received: Int
+    }
+    var liveAudioLink: LiveAudioLink?
     /// This iPhone's microphone is refused or delivered only silence in the current / last call (call screen, Link tab).
     var micWarning: MicWarning?
     private var pendingSms: [Int: Sms] = [:]

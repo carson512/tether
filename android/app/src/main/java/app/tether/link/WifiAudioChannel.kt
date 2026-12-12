@@ -196,7 +196,9 @@ class WifiAudioChannel(
             val current = collectLocalIpv4s()
             if (current == lastIps) return
             lastIps = current
-            // Interface IP changed (e.g. hotspot toggled or Wi-Fi switched); drop stale peer until re-probed.
+            // Interface IP changed (e.g. hotspot toggled or Wi-Fi switched); rotate keys & counters
+            // so a peer that called stop() on empty IPs does not restart at ctr=0 against an old recvCounter.
+            if (current.isNotEmpty()) rotateSecretLocked()
             peerAddress = null
             lastRxAt = 0L
             Log.i(TAG, "wifi audio ips changed: $current")
@@ -251,12 +253,8 @@ class WifiAudioChannel(
                 val nif = ifaces.nextElement()
                 if (!nif.isUp || nif.isLoopback || nif.isPointToPoint) continue
                 val name = nif.name.lowercase()
-                if (EXCLUDED_IFACE_PREFIXES.any { name.startsWith(it) }) continue
-                val priority = when {
-                    name.startsWith("ap") || name.startsWith("softap") || name.startsWith("swlan") -> 0
-                    name.startsWith("wlan") -> 1
-                    else -> 2
-                }
+                if (!isWifiOrHotspotInterface(name)) continue
+                val priority = if (name.startsWith("wlan") || name.startsWith("wifi")) 1 else 0
                 val addrs = nif.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
@@ -269,6 +267,17 @@ class WifiAudioChannel(
             return candidates.sortedBy { it.first }.map { it.second }.distinct()
         }
 
-        private val EXCLUDED_IFACE_PREFIXES = listOf("rmnet", "ccmni", "tun", "ppp", "dummy", "v4-", "clat")
+        /**
+         * Returns true only for Wi-Fi station and SoftAP/hotspot interfaces, excluding
+         * cellular (e.g. rmnet, ccmni, sipa_eth), VPN (tun, ppp), and other non-Wi-Fi links.
+         */
+        fun isWifiOrHotspotInterface(name: String): Boolean {
+            val lower = name.lowercase()
+            return lower.startsWith("ap") ||
+                lower.startsWith("softap") ||
+                lower.startsWith("swlan") ||
+                lower.startsWith("wlan") ||
+                lower.startsWith("wifi")
+        }
     }
 }

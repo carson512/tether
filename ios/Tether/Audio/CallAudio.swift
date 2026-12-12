@@ -153,6 +153,7 @@ final class CallAudio: @unchecked Sendable {
         /// Of `frames`, those that held the far end's voice (SpeechLevel): a "no sound" report shows whether speech came.
         var speechFrames = 0 }
     private var lastArrival: UInt64 = 0
+    private var lastUiPublish: UInt64 = 0
     private var jitterSum = 0.0
     /// Debug (-TetherEcho): send every received frame straight back with the same sequence number instead of
     /// the microphone, so the Android phone can time the whole link round trip (its encode → BLE → our decode/encode → BLE → its decode).
@@ -332,6 +333,10 @@ final class CallAudio: @unchecked Sendable {
     private func startLocked(rebuild: Bool = false) {
         guard !running else { return }
         // The unit tests' host has no call and must not open the microphone: everything but the engine runs.
+        if !rebuild {
+            lastUiPublish = 0
+            publishLiveStats(now: DispatchTime.now().uptimeNanoseconds, force: true)
+        }
         if Self.underTests { return }
         let rate = coder?.rate ?? 16000
         let input = engine.inputNode
@@ -563,7 +568,26 @@ final class CallAudio: @unchecked Sendable {
                                       rtt, snapshot.delayMs, snapshot.playoutMs, spreadMs, concealedMs, snapshot.underruns, snapshot.trimmedMs,
                                       Double(playout.speechTrimmed) / playRate * 1000, snapshot.addedMs, snapshot.lost,
                                       snapshot.frames, snapshot.speechFrames, snapshot.jitterMs, snapshot.worstGapMs, playout.driftPpm, snapshot.ioBufferMs, snapshot.outputLatencyMs))
-        DispatchQueue.main.async { MainActor.assumeIsolatedCompat { AppModel.shared.lastAudioStats = snapshot } }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolatedCompat {
+                AppModel.shared.lastAudioStats = snapshot
+                AppModel.shared.liveAudioLink = nil
+            }
+        }
+    }
+
+    private func publishLiveStats(now: UInt64, force: Bool = false) {
+        guard force || now >= lastUiPublish + 1_000_000_000 else { return }
+        lastUiPublish = now
+        let live = AppModel.LiveAudioLink(
+            mode: link.audioTransportLabel,
+            isWifi: link.isWifiAudioActive,
+            rttMs: link.audioRoundTripMs,
+            playoutMs: Int((Double(playout.target) / max(playRate, 1) * 1000).rounded()),
+            lost: stats.lost,
+            received: stats.frames
+        )
+        DispatchQueue.main.async { MainActor.assumeIsolatedCompat { AppModel.shared.liveAudioLink = live } }
     }
 
     private func receive(_ f: AudioFrame, at now: UInt64) {
@@ -594,6 +618,7 @@ final class CallAudio: @unchecked Sendable {
         }
         lastArrival = now
         stats.frames += 1
+        publishLiveStats(now: now)
         // Frames the Android phone dropped for lateness: the decoder's concealment takes their place (up to two, as the
         // Android phone does for the uplink). It must run before this frame is decoded: concealment continues from the
         // last decoded frame, and the decoder then moves smoothly into this one.
