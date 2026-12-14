@@ -105,6 +105,7 @@ class Hub(private val app: TetherApp) : ConnectionListener {
         onUplinkAudio = { payload -> if (audio.running && audio.target != null) audio.onUplink(payload) },
         onOfferChanged = { offer -> targets(real = true).forEach { if (!it.transport.dry) it.send(offer) } },
     )
+    private val tcpControl = TcpControlServer(app) { onTransport(it) }
 
     /** 供界面展示当前音频通道模式（Wi-Fi UDP / BLE L2CAP / BLE GATT）与实时丢帧/抖动指标。 */
     fun audioLinkSummary(conn: Connection): String {
@@ -225,6 +226,7 @@ class Hub(private val app: TetherApp) : ConnectionListener {
         // Follow the hotspot / Bluetooth PAN coming and going (the proxy and its PAC answer there only).
         work.scheduleWithFixedDelay({ runCatching { share.refresh() }; runCatching { LinkService.running?.peripheral?.ensureAdvertising() } }, 2, 10, TimeUnit.SECONDS)
         runCatching { wifiAudio.start() }.onFailure { Log.w(TAG, "wifi audio start failed: ${it.message}") }
+        runCatching { tcpControl.start() }.onFailure { Log.w(TAG, "wifi-tcp control start failed: ${it.message}") }
         // JIT-compile the Opus encoder/decoder now: cold, the first seconds of a call cost 3-4× more per frame.
         Thread({ runCatching { OpusCodec().apply { repeat(300) { i -> encode(ShortArray(320) { ((it * 37 + i) % 2000 - 1000).toShort() }).forEach { f -> decode(f) } } } } }, "opus-warmup")
             .apply { priority = Thread.MIN_PRIORITY }.start()
