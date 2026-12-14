@@ -68,6 +68,7 @@ public final class TetherLink: NSObject {
     private var keys: SessionKeys?
     private lazy var wifiAudio = WifiAudioTransport(
         queue: queue,
+        idleSleep: true,
         onAudio: { [weak self] frame in
             guard let self else { return }
             self.delegate?.link(self, didReceiveAudio: frame)
@@ -87,7 +88,12 @@ public final class TetherLink: NSObject {
     private var callsUp = false
     /// The app tells the link whether any call is up (after every call change), so it never restarts the session to
     /// try L2CAP again during a call.
-    public func setCallsUp(_ up: Bool) { queue.async { self.callsUp = up } }
+    public func setCallsUp(_ up: Bool) {
+        queue.async {
+            self.callsUp = up
+            self.wifiAudio.setCallActive(up)
+        }
+    }
     private var audioBacklog = 0
     /// Round trip of the last keep-alive ping over the link, in ms (nil until one came back).
     public private(set) var lastRoundTripMs: Int?
@@ -596,6 +602,8 @@ public final class TetherLink: NSObject {
             } else if h.t == WifiAudioTransport.offerType {
                 if let offer = try? Control.body(WifiOfferBody.self, from: payload) { wifiAudio.configure(offer) }
                 return
+            } else if h.t == MsgType.audioStart {
+                wifiAudio.setCallActive(true)
             }
             delegate?.link(self, didReceive: h, data: payload)
         case Proto.channelAudio:

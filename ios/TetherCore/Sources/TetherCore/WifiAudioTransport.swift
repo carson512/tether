@@ -41,6 +41,8 @@ public final class WifiAudioTransport: @unchecked Sendable {
     private var lastRxAt = Date.distantPast
     private var lastTxAt = Date.distantPast
     private var keepalive: DispatchSourceTimer?
+    private let idleSleep: Bool
+    private var callActive: Bool
 
     #if canImport(Network)
     private var probes: [NWConnection] = []
@@ -57,10 +59,28 @@ public final class WifiAudioTransport: @unchecked Sendable {
         #endif
     }
 
-    public init(queue: DispatchQueue, onAudio: @escaping (AudioFrame) -> Void, log: @escaping (String) -> Void) {
+    public init(queue: DispatchQueue, idleSleep: Bool = false, onAudio: @escaping (AudioFrame) -> Void, log: @escaping (String) -> Void) {
         self.queue = queue
+        self.idleSleep = idleSleep
+        self.callActive = !idleSleep
         self.onAudio = onAudio
         self.log = log
+    }
+
+    public func setCallActive(_ active: Bool) {
+        #if canImport(Network)
+        guard idleSleep, active != callActive else { return }
+        callActive = active
+        if active {
+            if offerPort > 0 && !offerIps.isEmpty && sendKey != nil {
+                startPathMonitorIfNeeded()
+                startKeepaliveIfNeeded()
+                startProbes()
+            }
+        } else {
+            pauseTransport()
+        }
+        #endif
     }
 
     public func configure(_ offer: WifiOfferBody) {
@@ -83,10 +103,27 @@ public final class WifiAudioTransport: @unchecked Sendable {
 
         offerPort = UInt16(offer.port)
         offerIps = offer.ips
-        startPathMonitorIfNeeded()
-        startKeepaliveIfNeeded()
-        startProbes()
+        if callActive {
+            startPathMonitorIfNeeded()
+            startKeepaliveIfNeeded()
+            startProbes()
+        } else {
+            pauseTransport()
+        }
         #endif
+    }
+
+    private func pauseTransport() {
+        #if canImport(Network)
+        keepalive?.cancel()
+        keepalive = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        cancelConnections()
+        lastInterfaceSignature = ""
+        #endif
+        lastRxAt = .distantPast
+        lastTxAt = .distantPast
     }
 
     public func stop() {
