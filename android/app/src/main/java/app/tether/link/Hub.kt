@@ -126,6 +126,9 @@ class Hub(private val app: TetherApp) : ConnectionListener {
             ringingWithClient = CallRegistry.list().any { it.state == "ringing" } && targets(real = true).isNotEmpty())
     /** Whether the calls' audio is on the phone itself (AudioOwner.onPhone): its call screen then has every control. */
     fun callOnPhone(): Boolean = AudioOwner.onPhone(audio.owner, audio.running, helper.audioBlocked() || audio.givenBack)
+    /** Hands the active call's audio back to this phone's earpiece and microphone without ending the call. */
+    fun handBackToPhone() = audio.handBackToPhone()
+
     /** The client that has (or is to have) the calls' audio, for the phone's call screen ("on iPhone"). */
     fun callClientName(): String? = audio.announcedOwner()?.name
     private val radioPushPending = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -1476,10 +1479,23 @@ class Hub(private val app: TetherApp) : ConnectionListener {
         /** Audio control lock (a ReentrantLock so the ring path can give up waiting for it). */
         private val lock = java.util.concurrent.locks.ReentrantLock()
 
+        /** User tapped "Phone" on this phone's call screen: stop bridging and keep audio on the phone until this call ends or a client takes it. */
+        fun handBackToPhone() {
+            lock.lock()
+            try {
+                if (givenBack) return
+                givenBack = true
+            } finally {
+                lock.unlock()
+            }
+            LinkLog.add("call audio: handed back to the Android phone by user")
+            audioCtl.execute { reconcile(); broadcastCalls(); pushStatus() }
+        }
+
         /** A client answered, dialed or asked to move the call to itself. */
         fun claim(c: Connection) {
             c.lastAction = SystemClock.elapsedRealtime()
-            lock.lock(); try { owner = c; claimedKey = keyOf(c); claimedAt = c.lastAction } finally { lock.unlock() }
+            lock.lock(); try { givenBack = false; owner = c; claimedKey = keyOf(c); claimedAt = c.lastAction } finally { lock.unlock() }
             audioCtl.execute { reconcile() }
         }
 

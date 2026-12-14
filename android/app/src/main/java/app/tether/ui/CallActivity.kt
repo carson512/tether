@@ -166,10 +166,11 @@ class CallActivity : Activity() {
                 buttons.addView(row(row))
             }
             !onPhone -> {
-                // Bridged to a client: as before 1.3.1, Speaker and End only (the client has mute, keypad and hold).
+                // Bridged to a client: Speaker, Phone (hand audio back to this device), and End.
                 val speaker = audio?.route == CallAudioState.ROUTE_SPEAKER
                 buttons.addView(row(listOf(
                     round(getString(R.string.speaker), if (speaker) R.color.accent else R.color.muted) { CallRegistry.speaker(!speaker) },
+                    round(getString(R.string.call_route_phone), R.color.warn) { hub()?.handBackToPhone(); refresh() },
                     round(getString(R.string.end_call), R.color.bad) { CallRegistry.end(cid) })))
             }
             keypad -> {
