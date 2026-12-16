@@ -290,6 +290,7 @@ final class CallAudio: @unchecked Sendable {
                 if self.running && (self.coder?.rate ?? 16000) != self.playRate { self.stopLocked() }
                 self.startLocked()
                 self.observeSessionRoute()   // a next call on a still-active session: stop() removed it
+                if !self.running { self.retryLater() }
             }
         }
     }
@@ -302,6 +303,7 @@ final class CallAudio: @unchecked Sendable {
             self.rebuildRetries = 0
             self.startLocked()
             self.observeSessionRoute()
+            if !self.running { self.retryLater() }
         }
     }
 
@@ -330,7 +332,7 @@ final class CallAudio: @unchecked Sendable {
 
     /// `rebuild`: a route change on a running call; the playout buffer, ringback and statistics carry over so the
     /// far end keeps playing after the switch (only the graph, its formats and converters are new).
-    private func startLocked(rebuild: Bool = false) {
+    private func startLocked(rebuild: Bool = false, allowPlayOnly: Bool = false) {
         guard !running else { return }
         // The unit tests' host has no call and must not open the microphone: everything but the engine runs.
         if !rebuild {
@@ -340,23 +342,31 @@ final class CallAudio: @unchecked Sendable {
         if Self.underTests { return }
         let rate = coder?.rate ?? 16000
         let input = engine.inputNode
-        do { try input.setVoiceProcessingEnabled(!noVoiceProcessing) } catch { NSLog("[audio] voice processing: %@", "\(error)") }
-        let inFormat = input.outputFormat(forBus: 0)
+        let sessionInputReady = AVAudioSession.sharedInstance().isInputAvailable
+        if sessionInputReady {
+            do { try input.setVoiceProcessingEnabled(!noVoiceProcessing) } catch { NSLog("[audio] voice processing: %@", "\(error)") }
+        }
+        let inFormat = sessionInputReady ? input.outputFormat(forBus: 0) : AVAudioFormat()
         // Touch the output node before the main mixer exists (the I/O layout this engine was tuned with).
-        _ = engine.outputNode.inputFormat(forBus: 0)
-        guard inFormat.sampleRate > 0,
+        let outFormat = engine.outputNode.inputFormat(forBus: 0)
+        let hasInput = sessionInputReady && inFormat.sampleRate > 0 && inFormat.channelCount > 0
+        guard (hasInput || (allowPlayOnly && outFormat.sampleRate > 0)),
               let codecFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: rate, channels: 1, interleaved: true),
               let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false) else {
-            NSLog("[audio] no input format"); return
+            NSLog("[audio] no input format (inputAvailable=%d)", sessionInputReady ? 1 : 0); return
         }
         let keepPlayout = rebuild && playRate == rate
         playRate = rate
         if !keepPlayout { playout = PlayoutBuffer(rate: rate) }
-        captureFormat = codecFormat
-        guard let mono = AVAudioFormat(standardFormatWithSampleRate: inFormat.sampleRate, channels: 1) else { return }
-        captureMono = mono
-        captureConverter = AVAudioConverter(from: mono, to: codecFormat)
-        captureRing = SampleRing(capacity: Int(inFormat.sampleRate))
+        captureFormat = hasInput ? codecFormat : nil
+        if hasInput, let mono = AVAudioFormat(standardFormatWithSampleRate: inFormat.sampleRate, channels: 1) {
+            captureMono = mono
+            captureConverter = AVAudioConverter(from: mono, to: codecFormat)
+            captureRing = SampleRing(capacity: Int(inFormat.sampleRate))
+        } else {
+            captureMono = nil
+            captureConverter = nil
+        }
 
         // Playback: the render thread pulls straight from the playout buffer (no scheduled backlog).
         let buffer = playout
@@ -377,23 +387,28 @@ final class CallAudio: @unchecked Sendable {
             }
             return noErr
         }
-        // Capture: the sink node gets each I/O buffer (≈10 ms). It only copies channel 0 into a ring;
-        // a 10 ms pump on the audio queue converts and encodes (nothing allocates on the real-time thread).
-        let ring = captureRing
-        let interleaved = inFormat.isInterleaved
-        let channels = Int(inFormat.channelCount)
-        let snk = AVAudioSinkNode { _, frameCount, abl -> OSStatus in
-            let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: abl))
-            guard let first = list.first, let data = first.mData?.assumingMemoryBound(to: Float.self) else { return noErr }
-            ring.write(data, Int(frameCount), stride: interleaved ? channels : 1)
-            return noErr
-        }
         engine.attach(src)
-        engine.attach(snk)
-        engine.connect(input, to: snk, format: inFormat)
         engine.connect(src, to: engine.mainMixerNode, format: playFormat)
         source = src
-        sink = snk
+        if hasInput {
+            // Capture: the sink node gets each I/O buffer (≈10 ms). It only copies channel 0 into a ring;
+            // a 10 ms pump on the audio queue converts and encodes (nothing allocates on the real-time thread).
+            let ring = captureRing
+            let interleaved = inFormat.isInterleaved
+            let channels = Int(inFormat.channelCount)
+            let snk = AVAudioSinkNode { _, frameCount, abl -> OSStatus in
+                let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: abl))
+                guard let first = list.first, let data = first.mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+                ring.write(data, Int(frameCount), stride: interleaved ? channels : 1)
+                return noErr
+            }
+            engine.attach(snk)
+            engine.connect(input, to: snk, format: inFormat)
+            sink = snk
+        } else {
+            sink = nil
+            LinkJournal.shared.add("call audio: playback only (current route has no microphone)")
+        }
         engine.prepare()
         do {
             try engine.start()
@@ -416,11 +431,13 @@ final class CallAudio: @unchecked Sendable {
         builtFormat = engineFormat()
         rebuildRetries = 0
         running = true
-        let p = DispatchSource.makeTimerSource(queue: q)
-        p.schedule(deadline: .now() + 0.005, repeating: 0.005, leeway: .milliseconds(1))   // 5 ms: frames leave ≤ 5 ms after capture
-        p.setEventHandler { [weak self] in self?.drainCapture() }
-        p.resume()
-        pump = p
+        if hasInput {
+            let p = DispatchSource.makeTimerSource(queue: q)
+            p.schedule(deadline: .now() + 0.005, repeating: 0.005, leeway: .milliseconds(1))   // 5 ms: frames leave ≤ 5 ms after capture
+            p.setEventHandler { [weak self] in self?.drainCapture() }
+            p.resume()
+            pump = p
+        }
         // Speaker / headset / car route changes reconfigure the engine and stop it: build a fresh one.
         routeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
             guard let self else { return }
@@ -432,13 +449,16 @@ final class CallAudio: @unchecked Sendable {
         stats.outputLatencyMs = s.outputLatency * 1000
         NSLog("[audio] started %@ @ %.0f Hz; io %.1f ms, in %.1f ms, out %.1f ms, voice processing %@, input %.0f Hz × %d",
               remote?.codec ?? "(waiting for codec)", rate, stats.ioBufferMs, stats.inputLatencyMs, stats.outputLatencyMs,
-              noVoiceProcessing ? "off" : "on", inFormat.sampleRate, Int(inFormat.channelCount))
+              noVoiceProcessing ? "off" : "on", hasInput ? inFormat.sampleRate : 0, hasInput ? Int(inFormat.channelCount) : 0)
     }
 
     /// Route change or engine configuration change while a call's session is active (TetherCore decides).
     private func routeEvent(configurationChanged: Bool) {
         guard sessionRouteObserver != nil || configurationChanged else { return }   // not after stop()
         let now = engineFormat()
+        if running && engine.isRunning && (builtFormat?.inputRate ?? 0) == 0 && now.inputRate <= 0 && now.outputRate > 0 {
+            return
+        }
         let t = DispatchTime.now().uptimeNanoseconds
         rebuildTimes.removeAll { t - $0 > 3_000_000_000 }
         apply(EngineDecision.onRouteEvent(sessionActive: sessionActive, running: running, configurationChanged: configurationChanged,
@@ -511,8 +531,14 @@ final class CallAudio: @unchecked Sendable {
     }
 
     /// The new route has no input yet (Bluetooth hands-free takes a moment): try again shortly, ~2 s at most.
+    /// If no microphone appears after the retries, fall back to playback-only so the user still hears the far end.
     private func retryLater() {
-        guard rebuildRetries < 20 else { NSLog("[audio] no usable route after a change"); return }
+        guard rebuildRetries < 20 else {
+            NSLog("[audio] no input after retries: starting playback-only")
+            engine = AVAudioEngine()
+            startLocked(rebuild: true, allowPlayOnly: true)
+            return
+        }
         rebuildRetries += 1
         q.asyncAfter(deadline: .now() + 0.1) { [weak self] in
             // The call may have ended meanwhile (stop() removes the route observer before CallKit deactivates).
