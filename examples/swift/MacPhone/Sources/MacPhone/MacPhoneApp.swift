@@ -1,6 +1,8 @@
+import AppKit
 import Foundation
 import SwiftUI
 import TetherCore
+import UserNotifications
 
 struct MacCallItem: Identifiable, Equatable {
     let cid: String
@@ -9,6 +11,7 @@ struct MacCallItem: Identifiable, Equatable {
     var state: String
     var dir: String
     var elsewhere: Bool
+    var connectedAt: Date?
     var id: String { cid }
 }
 
@@ -18,24 +21,44 @@ final class MacPhoneModel: ObservableObject {
     @Published var pairingCode = ""
     @Published var dialNumber = ""
     @Published var calls: [MacCallItem] = []
+    @Published var sims: [SimInfo] = []
+    @Published var selectedSub: Int?
+    @Published var dialError: String?
+    @Published var audioMetrics = MacAudioMetrics()
     @Published var muted = false
     @Published var logs: [String] = []
 
     let link = WifiControlLink()
     private let audio = MacCallAudio()
+    private let tonePlayer = DialTonePlayer()
+    private var userPickedSim = false
+    private var statsTimer: Timer?
+    private var notifiedRingingCids: Set<String> = []
+    private let notifDelegate = IncomingCallNotificationDelegate()
 
     init() {
         hostInput = link.store.lastHost ?? "192.168.43.1"
         link.onLog = { [weak self] line in
             self?.appendLog(line)
         }
+        audio.onLog = { [weak self] line in
+            DispatchQueue.main.async { self?.appendLog(line) }
+        }
         link.onAudioFrame = { [weak self] frame in
+            self?.tonePlayer.stopRingback()
             self?.audio.receiveDownlink(frame)
         }
         link.onMessage = { [weak self] header, data in
             self?.handleMessage(header, data: data)
         }
         link.startDiscovery()
+        setupNotifications()
+        if link.store.peerKey != nil && !hostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                guard let self, !self.link.isConnected else { return }
+                self.connectManual()
+            }
+        }
     }
 
     func connectManual() {
@@ -50,12 +73,28 @@ final class MacPhoneModel: ObservableObject {
         link.connect(endpoint: ep.endpoint, pairingCode: code.isEmpty ? nil : code)
     }
 
+    func markUserPickedSim() {
+        userPickedSim = true
+    }
+
+    func pressKey(_ key: String) {
+        tonePlayer.playKey(key)
+        if let active = calls.first(where: { $0.state == "active" }) {
+            struct DtmfBody: Encodable { let cid: String; let d: String }
+            link.send(MsgType.callDtmf, DtmfBody(cid: active.cid, d: key))
+        } else {
+            dialNumber += key
+        }
+    }
+
     func dial() {
         let num = dialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !num.isEmpty else { return }
-        struct DialBody: Encodable { let num: String }
-        link.send(MsgType.callDial, DialBody(num: num))
-        appendLog("[call] dialing \(num)")
+        dialError = nil
+        struct DialBody: Encodable { let num: String; let sub: Int? }
+        link.send(MsgType.callDial, DialBody(num: num, sub: selectedSub))
+        let simLabel = sims.first(where: { $0.sub == selectedSub })?.name ?? "default SIM"
+        appendLog("[call] dialing \(num) (\(simLabel))")
     }
 
     func answer(_ cid: String) {
@@ -88,29 +127,80 @@ final class MacPhoneModel: ObservableObject {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let b = obj["b"] as? [String: Any] else { return }
         switch h.t {
+        case MsgType.status:
+            if let st = try? Control.body(StatusBody.self, from: data) {
+                sims = st.sims
+                let validCurrent = selectedSub.map { sub in st.sims.contains(where: { $0.sub == sub }) } ?? false
+                if !validCurrent || !userPickedSim {
+                    selectedSub = st.sims.first(where: { $0.slot == 1 })?.sub
+                        ?? st.defaultSub
+                        ?? st.sims.first?.sub
+                }
+            }
+        case MsgType.callDialed:
+            let ok = (b["ok"] as? Bool) ?? false
+            if !ok {
+                let err = (b["err"] as? String) ?? "unknown error"
+                dialError = err
+                tonePlayer.stopRingback()
+                appendLog("[call] dial failed: \(err)")
+            }
         case MsgType.callState:
-            if let item = parseCall(b) {
+            if let item = parseCall(b, existing: calls.first(where: { $0.cid == (b["cid"] as? String) })) {
                 if item.state == "ended" {
                     calls.removeAll { $0.cid == item.cid }
-                } else if let idx = calls.firstIndex(where: { $0.cid == item.cid }) {
-                    calls[idx] = item
+                    clearIncomingAlert(cid: item.cid)
+                    tonePlayer.stopRingback()
                 } else {
-                    calls.append(item)
+                    if let idx = calls.firstIndex(where: { $0.cid == item.cid }) {
+                        calls[idx] = item
+                    } else {
+                        calls.append(item)
+                    }
+                    if item.state == "ringing" {
+                        triggerIncomingAlert(for: item)
+                    } else {
+                        clearIncomingAlert(cid: item.cid)
+                    }
+                    if item.dir == "out" && (item.state == "dialing" || item.state == "connecting") {
+                        tonePlayer.startRingback()
+                    } else if item.state == "active" {
+                        tonePlayer.stopRingback()
+                    }
                 }
             }
         case MsgType.callList:
             if let arr = b["calls"] as? [[String: Any]] {
-                calls = arr.compactMap(parseCall).filter { $0.state != "ended" }
+                let old = calls
+                calls = arr.compactMap { d in
+                    parseCall(d, existing: old.first(where: { $0.cid == (d["cid"] as? String) }))
+                }.filter { $0.state != "ended" }
+                for c in calls where c.state == "ringing" {
+                    triggerIncomingAlert(for: c)
+                }
+                let ringingIds = Set(calls.filter { $0.state == "ringing" }.map(\.cid))
+                for stale in notifiedRingingCids.subtracting(ringingIds) {
+                    clearIncomingAlert(cid: stale)
+                }
+                if !calls.contains(where: { $0.dir == "out" && ($0.state == "dialing" || $0.state == "connecting") }) {
+                    tonePlayer.stopRingback()
+                }
             }
         case MsgType.audioStart:
             let rate = (b["rate"] as? Double) ?? 16_000
             appendLog("[audio] start @ \(Int(rate)) Hz")
+            link.setCallActive(true)
+            tonePlayer.teardown()
             audio.start(sampleRate: rate) { [weak self] frame in
                 self?.link.sendAudio(frame)
             }
+            startStatsTimer()
         case MsgType.audioStop:
             appendLog("[audio] stop")
+            link.setCallActive(false)
+            tonePlayer.stopRingback()
             audio.stop()
+            stopStatsTimer()
             muted = false
         case MsgType.error:
             appendLog("[err] \(b["msg"] ?? data)")
@@ -119,21 +209,128 @@ final class MacPhoneModel: ObservableObject {
         }
     }
 
-    private func parseCall(_ d: [String: Any]) -> MacCallItem? {
+    private func parseCall(_ d: [String: Any], existing: MacCallItem? = nil) -> MacCallItem? {
         guard let cid = d["cid"] as? String, let state = d["state"] as? String else { return nil }
+        var connected = existing?.connectedAt
+        if state == "active" {
+            if let sinceMs = d["since"] as? Double {
+                connected = Date(timeIntervalSince1970: sinceMs / 1000.0)
+            } else if let sinceInt = d["since"] as? Int64 {
+                connected = Date(timeIntervalSince1970: Double(sinceInt) / 1000.0)
+            } else if connected == nil {
+                connected = Date()
+            }
+        }
         return MacCallItem(
             cid: cid,
             num: (d["num"] as? String) ?? "",
             name: d["name"] as? String,
             state: state,
             dir: (d["dir"] as? String) ?? "",
-            elsewhere: (d["elsewhere"] as? Bool) ?? false
+            elsewhere: (d["elsewhere"] as? Bool) ?? false,
+            connectedAt: connected
         )
+    }
+
+    private func startStatsTimer() {
+        statsTimer?.invalidate()
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.audioMetrics = self.audio.metrics()
+            }
+        }
+    }
+
+    private func stopStatsTimer() {
+        statsTimer?.invalidate()
+        statsTimer = nil
+        audioMetrics = MacAudioMetrics()
+    }
+
+    private func setupNotifications() {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let center = UNUserNotificationCenter.current()
+        notifDelegate.onAnswer = { [weak self] cid in
+            Task { @MainActor [weak self] in
+                self?.answer(cid)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        notifDelegate.onDecline = { [weak self] cid in
+            Task { @MainActor [weak self] in
+                self?.reject(cid)
+            }
+        }
+        notifDelegate.onOpen = {
+            Task { @MainActor in
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        center.delegate = notifDelegate
+        let answerAct = UNNotificationAction(identifier: "ANSWER", title: "Answer", options: [.foreground])
+        let declineAct = UNNotificationAction(identifier: "DECLINE", title: "Decline", options: [.destructive])
+        let category = UNNotificationCategory(identifier: "INCOMING_CALL", actions: [answerAct, declineAct], intentIdentifiers: [])
+        center.setNotificationCategories([category])
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    private func triggerIncomingAlert(for call: MacCallItem) {
+        guard !notifiedRingingCids.contains(call.cid) else { return }
+        notifiedRingingCids.insert(call.cid)
+        tonePlayer.startIncomingRing()
+        NSApp.activate(ignoringOtherApps: true)
+
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Incoming Call"
+        let who = (call.name?.isEmpty == false ? call.name : nil) ?? (call.num.isEmpty ? "Unknown" : call.num)
+        content.body = call.num.isEmpty || who == call.num ? who : "\(who) (\(call.num))"
+        content.categoryIdentifier = "INCOMING_CALL"
+        content.userInfo = ["cid": call.cid]
+        let req = UNNotificationRequest(identifier: "call-\(call.cid)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    private func clearIncomingAlert(cid: String) {
+        notifiedRingingCids.remove(cid)
+        if !calls.contains(where: { $0.state == "ringing" }) {
+            tonePlayer.stopIncomingRing()
+        }
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["call-\(cid)"])
     }
 
     private func appendLog(_ s: String) {
         logs.append(s)
         if logs.count > 120 { logs.removeFirst(logs.count - 120) }
+    }
+}
+
+final class IncomingCallNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    var onAnswer: ((String) -> Void)?
+    var onDecline: ((String) -> Void)?
+    var onOpen: (() -> Void)?
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        let cid = response.notification.request.content.userInfo["cid"] as? String
+        switch response.actionIdentifier {
+        case "ANSWER":
+            if let cid { onAnswer?(cid) }
+        case "DECLINE":
+            if let cid { onDecline?(cid) }
+        default:
+            onOpen?()
+        }
+        completionHandler()
     }
 }
 
@@ -180,7 +377,7 @@ struct ContentView: View {
                             .frame(width: 8, height: 8)
                         Text(link.statusText).font(.caption)
                         Spacer()
-                        Text(link.wifiAudioActive ? "UDP Audio: Active" : "UDP Audio: Standby (TCP fallback)")
+                        Text(wifiStatusLabel)
                             .font(.caption)
                             .foregroundStyle(link.wifiAudioActive ? .green : .secondary)
                     }
@@ -199,26 +396,46 @@ struct ContentView: View {
 
             if !model.calls.isEmpty {
                 GroupBox("Active Calls") {
-                    VStack(spacing: 8) {
-                        ForEach(model.calls) { c in
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(c.name ?? (c.num.isEmpty ? "Unknown" : c.num)).font(.headline)
-                                    Text("\(c.state) · \(c.num)").font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if c.state == "ringing" {
-                                    Button("Answer") { model.answer(c.cid) }
-                                        .buttonStyle(.borderedProminent)
-                                    Button("Decline") { model.reject(c.cid) }
-                                } else {
-                                    if c.elsewhere {
-                                        Button("Take Audio") { model.takeAudio() }
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        VStack(spacing: 8) {
+                            ForEach(model.calls) { c in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(c.name ?? (c.num.isEmpty ? "Unknown" : c.num)).font(.headline)
+                                        Text("\(callStatusText(c, now: ctx.date)) · \(c.num)")
+                                            .font(.caption)
+                                            .monospacedDigit()
+                                            .foregroundStyle(.secondary)
                                     }
-                                    Button(model.muted ? "Unmute" : "Mute") { model.toggleMute() }
-                                    Button("Hang Up") { model.end(c.cid) }
-                                        .tint(.red)
+                                    Spacer()
+                                    if c.state == "ringing" {
+                                        Button("Answer") { model.answer(c.cid) }
+                                            .buttonStyle(.borderedProminent)
+                                        Button("Decline") { model.reject(c.cid) }
+                                    } else {
+                                        if c.elsewhere {
+                                            Button("Take Audio") { model.takeAudio() }
+                                        }
+                                        Button(model.muted ? "Unmute" : "Mute") { model.toggleMute() }
+                                        Button("Hang Up") { model.end(c.cid) }
+                                            .tint(.red)
+                                    }
                                 }
+                            }
+                            if model.audioMetrics.active {
+                                HStack(spacing: 10) {
+                                    Text("RX \(model.audioMetrics.rxFrames) · TX \(model.audioMetrics.txFrames)")
+                                    Text("Jitter Buf \(model.audioMetrics.avgBufMs)/\(model.audioMetrics.targetMs) ms")
+                                    Text("Up Backlog \(model.audioMetrics.upBacklogMs) ms")
+                                    if model.audioMetrics.underruns > 0 {
+                                        Text("Underrun \(model.audioMetrics.underruns)")
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                                .font(.caption2)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
                     }
@@ -228,19 +445,46 @@ struct ContentView: View {
 
             GroupBox("Dialer") {
                 VStack(spacing: 8) {
+                    if !model.sims.isEmpty {
+                        HStack {
+                            Text("SIM:").font(.caption).foregroundStyle(.secondary)
+                            Picker("SIM", selection: Binding(
+                                get: { model.selectedSub },
+                                set: { newSub in
+                                    model.selectedSub = newSub
+                                    model.markUserPickedSim()
+                                }
+                            )) {
+                                ForEach(model.sims) { sim in
+                                    Text(simLabel(sim)).tag(Optional(sim.sub))
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                        }
+                    }
                     HStack {
                         TextField("Phone number", text: $model.dialNumber)
                             .textFieldStyle(.roundedBorder)
                             .onSubmit { model.dial() }
+                        if !model.dialNumber.isEmpty {
+                            Button("⌫") { model.dialNumber.removeLast() }
+                        }
                         Button("Call") { model.dial() }
                             .buttonStyle(.borderedProminent)
                             .disabled(!link.isConnected || model.dialNumber.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    if let err = model.dialError {
+                        Text("Dial failed: \(err)")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     let rows = [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"], ["*", "0", "#"]]
                     ForEach(rows, id: \.self) { row in
                         HStack(spacing: 8) {
                             ForEach(row, id: \.self) { key in
-                                Button(key) { model.dialNumber += key }
+                                Button(key) { model.pressKey(key) }
                                     .frame(maxWidth: .infinity)
                             }
                         }
@@ -262,5 +506,37 @@ struct ContentView: View {
             }
         }
         .padding()
+    }
+
+    private var wifiStatusLabel: String {
+        if link.wifiAudioActive {
+            if let rtt = link.wifiAudioRttMs {
+                return "UDP Audio: Active (\(rtt) ms)"
+            }
+            return "UDP Audio: Active"
+        }
+        return "UDP Audio: Standby (TCP fallback)"
+    }
+
+    private func callStatusText(_ call: MacCallItem, now: Date) -> String {
+        switch call.state {
+        case "active":
+            if let t = call.connectedAt {
+                let sec = max(0, Int(now.timeIntervalSince(t)))
+                return String(format: "%02d:%02d", sec / 60, sec % 60)
+            }
+            return "Active"
+        case "dialing": return "Dialing..."
+        case "connecting": return "Connecting..."
+        case "ringing": return "Incoming"
+        case "holding": return "On hold"
+        default: return call.state
+        }
+    }
+
+    private func simLabel(_ sim: SimInfo) -> String {
+        let slot = "SIM\(sim.slot + 1)"
+        let name = sim.name.isEmpty ? sim.carrier : sim.name
+        return name.isEmpty ? slot : "\(slot) · \(name)"
     }
 }

@@ -57,6 +57,7 @@ final class WifiControlLink: ObservableObject {
     @Published var statusText = "Disconnected"
     @Published var isConnected = false
     @Published var wifiAudioActive = false
+    @Published var wifiAudioRttMs: Int?
     @Published var discovered: [DiscoveredEndpoint] = []
 
     var onMessage: ((MessageHeader, Data) -> Void)?
@@ -75,8 +76,9 @@ final class WifiControlLink: ObservableObject {
     private var nextId = 1
     private var keepalive: DispatchSourceTimer?
 
-    private lazy var wifiAudio = WifiAudioTransport(
+    private lazy var wifiAudio: WifiAudioTransport = WifiAudioTransport(
         queue: queue,
+        idleSleep: true,
         onAudio: { [weak self] frame in
             self?.onAudioFrame?(frame)
         },
@@ -89,7 +91,7 @@ final class WifiControlLink: ObservableObject {
     )
 
     func startDiscovery() {
-        queue.async {
+        queue.async { [self] in
             guard self.browser == nil else { return }
             let params = NWParameters.tcp
             params.includePeerToPeer = true
@@ -113,7 +115,7 @@ final class WifiControlLink: ObservableObject {
     }
 
     func connect(endpoint: NWEndpoint, pairingCode: String? = nil) {
-        queue.async {
+        queue.async { [self] in
             self.disconnectNow(reason: "reconnecting")
             let parsed = pairingCode.flatMap { PairingCode.parse($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             let peerStatic: Data
@@ -180,6 +182,16 @@ final class WifiControlLink: ObservableObject {
         reader = RecordReader()
         setStatus(reason, connected: false)
         DispatchQueue.main.async { self.wifiAudioActive = false }
+    }
+
+    func setCallActive(_ active: Bool) {
+        queue.async { [self] in
+            self.wifiAudio.setCallActive(active)
+            DispatchQueue.main.async {
+                self.wifiAudioActive = self.wifiAudio.isActive
+                self.wifiAudioRttMs = self.wifiAudio.lastRoundTripMs
+            }
+        }
     }
 
     func send<B: Encodable>(_ type: String, _ body: B) {
@@ -282,12 +294,16 @@ final class WifiControlLink: ObservableObject {
             if h.t == WifiAudioTransport.offerType {
                 if let offer = try? Control.body(WifiOfferBody.self, from: payload) {
                     wifiAudio.configure(offer)
-                    DispatchQueue.main.async { self.wifiAudioActive = self.wifiAudio.isActive }
+                    DispatchQueue.main.async {
+                        self.wifiAudioActive = self.wifiAudio.isActive
+                        self.wifiAudioRttMs = self.wifiAudio.lastRoundTripMs
+                    }
                 }
                 return
             }
             DispatchQueue.main.async {
                 self.wifiAudioActive = self.wifiAudio.isActive
+                self.wifiAudioRttMs = self.wifiAudio.lastRoundTripMs
                 self.onMessage?(h, payload)
             }
         case Proto.channelAudio:
@@ -314,7 +330,10 @@ final class WifiControlLink: ObservableObject {
         t.setEventHandler { [weak self] in
             guard let self else { return }
             self.sendNow(MsgType.ping, PingBody(ts: Int64(Date().timeIntervalSince1970 * 1000)))
-            DispatchQueue.main.async { self.wifiAudioActive = self.wifiAudio.isActive }
+            DispatchQueue.main.async {
+                self.wifiAudioActive = self.wifiAudio.isActive
+                self.wifiAudioRttMs = self.wifiAudio.lastRoundTripMs
+            }
         }
         t.resume()
         keepalive = t
