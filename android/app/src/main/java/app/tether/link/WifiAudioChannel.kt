@@ -38,27 +38,37 @@ import java.util.concurrent.TimeUnit
  */
 class WifiAudioChannel(
     private val context: Context,
-    private val onUplinkAudio: (ByteArray) -> Unit,
-    private val onOfferChanged: (Message) -> Unit,
+    private val onUplinkAudio: (Any, ByteArray) -> Unit,
+    private val onOfferChanged: (Any, Message) -> Unit,
 ) {
+    private class PeerSlot(val key: Any) {
+        @Volatile var session: SecureSession? = null
+        @Volatile var secret: ByteArray? = null
+        @Volatile var peerAddress: SocketAddress? = null
+        @Volatile var lastRxAt = 0L
+        @Volatile var generation = 0
+    }
+
     private val lock = Any()
+    private val slots = java.util.concurrent.ConcurrentHashMap<Any, PeerSlot>()
     private var socket: DatagramSocket? = null
     private var rxThread: Thread? = null
     private var monitor: ScheduledExecutorService? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile private var closed = false
-    @Volatile private var session: SecureSession? = null
-    @Volatile private var secret: ByteArray? = null
-    @Volatile private var peerAddress: SocketAddress? = null
-    @Volatile private var lastRxAt = 0L
     @Volatile private var lastIps: List<String> = emptyList()
-    @Volatile private var generation = 0
 
     val port: Int get() = socket?.localPort ?: 0
     val isActive: Boolean
-        get() = !closed && socket != null && session != null && peerAddress != null &&
-            (SystemClock.elapsedRealtime() - lastRxAt) < ACTIVE_TIMEOUT_MS
+        get() = !closed && socket != null && slots.values.any { isSlotActive(it) }
+
+    fun isActive(clientKey: Any): Boolean =
+        !closed && socket != null && slots[clientKey]?.let { isSlotActive(it) } == true
+
+    private fun isSlotActive(slot: PeerSlot): Boolean =
+        slot.session != null && slot.peerAddress != null &&
+            (SystemClock.elapsedRealtime() - slot.lastRxAt) < ACTIVE_TIMEOUT_MS
 
     fun start() {
         synchronized(lock) {
@@ -66,7 +76,6 @@ class WifiAudioChannel(
             closed = false
             val ds = DatagramSocket(0).apply { reuseAddress = true }
             socket = ds
-            rotateSecretLocked()
             lastIps = collectLocalIpv4s()
             rxThread = Thread({ rxLoop(ds) }, "wifi-audio-rx").apply { start() }
             registerNetworkCallback()
@@ -86,33 +95,36 @@ class WifiAudioChannel(
             runCatching { socket?.close() }
             socket = null
             rxThread = null
-            peerAddress = null
-            session = null
-            secret = null
-            lastRxAt = 0L
+            slots.clear()
         }
+    }
+
+    fun removeClient(clientKey: Any) {
+        slots.remove(clientKey)
     }
 
     /**
-     * Rotates keys for a newly established/replaced client link and builds the initial offer message.
+     * Rotates keys for a newly established/replaced client link and builds its independent offer message.
      */
-    fun buildFreshOffer(): Message? {
+    fun buildFreshOffer(clientKey: Any): Message? {
         synchronized(lock) {
             val ds = socket ?: return null
-            rotateSecretLocked()
-            peerAddress = null
-            lastRxAt = 0L
+            val slot = slots.computeIfAbsent(clientKey) { PeerSlot(it) }
+            rotateSecretLocked(slot)
+            slot.peerAddress = null
+            slot.lastRxAt = 0L
             lastIps = collectLocalIpv4s()
-            return buildOfferLocked(ds.localPort, lastIps)
+            return buildOfferLocked(slot, ds.localPort, lastIps)
         }
     }
 
-    /** Sends an encrypted AudioFrame over UDP if the peer Wi-Fi path is active. Returns true if sent. */
-    fun sendAudio(frameBytes: ByteArray): Boolean {
-        if (!isActive) return false
+    /** Sends an encrypted AudioFrame over UDP if [clientKey]'s Wi-Fi path is active. Returns true if sent. */
+    fun sendAudio(clientKey: Any, frameBytes: ByteArray): Boolean {
         val ds = socket ?: return false
-        val s = session ?: return false
-        val addr = peerAddress ?: return false
+        val slot = slots[clientKey] ?: return false
+        if (closed || !isSlotActive(slot)) return false
+        val s = slot.session ?: return false
+        val addr = slot.peerAddress ?: return false
         return try {
             val pktBytes = s.seal(Proto.CH_AUDIO, frameBytes).encoded()
             ds.send(DatagramPacket(pktBytes, pktBytes.size, addr))
@@ -145,21 +157,23 @@ class WifiAudioChannel(
                 val kind = buf[2].toInt() and 0xff
                 if (kind != Kind.SEALED) continue
                 val body = buf.copyOfRange(3, len)
-                val s = session ?: continue
-                when (val opened = s.openLenient(Record(kind, body))) {
-                    is SecureSession.Opened.Ok -> {
+                val rec = Record(kind, body)
+                for (slot in slots.values) {
+                    val s = slot.session ?: continue
+                    val opened = s.openLenient(rec)
+                    if (opened is SecureSession.Opened.Ok) {
                         val sender = packet.socketAddress
-                        if (peerAddress != sender) {
+                        if (slot.peerAddress != sender) {
                             Log.i(TAG, "wifi audio peer active: $sender")
                         }
-                        peerAddress = sender
-                        lastRxAt = SystemClock.elapsedRealtime()
+                        slot.peerAddress = sender
+                        slot.lastRxAt = SystemClock.elapsedRealtime()
                         when (opened.channel) {
-                            Proto.CH_AUDIO -> onUplinkAudio(opened.payload)
+                            Proto.CH_AUDIO -> onUplinkAudio(slot.key, opened.payload)
                             CH_PROBE -> sendProbePong(ds, s, sender, opened.payload)
                         }
+                        break
                     }
-                    is SecureSession.Opened.Dropped -> Unit
                 }
             } catch (_: IOException) {
                 if (!closed) Log.d(TAG, "wifi audio rx closed")
@@ -170,41 +184,42 @@ class WifiAudioChannel(
         }
     }
 
-    private fun rotateSecretLocked() {
+    private fun rotateSecretLocked(slot: PeerSlot) {
         val raw = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        secret = raw
+        slot.secret = raw
         val p2c = deriveDirectionKey(raw, "down")
         val c2p = deriveDirectionKey(raw, "up")
-        session = SecureSession(sendKey = p2c, recvKey = c2p)
-        generation++
+        slot.session = SecureSession(sendKey = p2c, recvKey = c2p)
+        slot.generation++
     }
 
-    private fun buildOfferLocked(listenPort: Int, ips: List<String>): Message {
-        val sec = secret ?: ByteArray(32)
+    private fun buildOfferLocked(slot: PeerSlot, listenPort: Int, ips: List<String>): Message {
+        val sec = slot.secret ?: ByteArray(32)
         val keyB64 = Base64.encodeToString(sec, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
         val body = JSONObject()
             .put("port", if (ips.isEmpty()) 0 else listenPort)
             .put("ips", JSONArray(ips))
             .put("key", keyB64)
-            .put("gen", generation)
+            .put("gen", slot.generation)
         return Message(MSG_OFFER, body)
     }
 
     private fun checkIps() {
-        val offer: Message? = synchronized(lock) {
-            if (closed || socket == null) return
+        val offers: List<Pair<Any, Message>> = synchronized(lock) {
+            val ds = socket ?: return
+            if (closed) return
             val current = collectLocalIpv4s()
             if (current == lastIps) return
             lastIps = current
-            // Interface IP changed (e.g. hotspot toggled or Wi-Fi switched); rotate keys & counters
-            // so a peer that called stop() on empty IPs does not restart at ctr=0 against an old recvCounter.
-            if (current.isNotEmpty()) rotateSecretLocked()
-            peerAddress = null
-            lastRxAt = 0L
             Log.i(TAG, "wifi audio ips changed: $current")
-            buildOfferLocked(socket!!.localPort, current)
+            slots.values.map { slot ->
+                if (current.isNotEmpty()) rotateSecretLocked(slot)
+                slot.peerAddress = null
+                slot.lastRxAt = 0L
+                slot.key to buildOfferLocked(slot, ds.localPort, current)
+            }
         }
-        if (offer != null) onOfferChanged(offer)
+        offers.forEach { (key, offer) -> onOfferChanged(key, offer) }
     }
 
     private fun registerNetworkCallback() {

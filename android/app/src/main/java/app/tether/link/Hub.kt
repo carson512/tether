@@ -102,16 +102,16 @@ class Hub(private val app: TetherApp) : ConnectionListener {
     val audio = AudioSession()
     private val wifiAudio = WifiAudioChannel(
         app,
-        onUplinkAudio = { payload -> if (audio.running && audio.target != null) audio.onUplink(payload) },
-        onOfferChanged = { offer -> targets(real = true).forEach { if (!it.transport.dry) it.send(offer) } },
+        onUplinkAudio = { clientKey, payload -> if (audio.running && audio.target === clientKey) audio.onUplink(payload) },
+        onOfferChanged = { clientKey, offer -> (clientKey as? Connection)?.takeIf { it.isUp && !it.transport.dry }?.send(offer) },
     )
     private val tcpControl = TcpControlServer(app) { onTransport(it) }
 
     /** 供界面展示当前音频通道模式（Wi-Fi UDP / BLE L2CAP / BLE GATT）与实时丢帧/抖动指标。 */
     fun audioLinkSummary(conn: Connection): String {
-        val mode = if (wifiAudio.isActive) "Wi-Fi UDP" else "BLE ${conn.transport.label.uppercase()}"
+        val mode = if (wifiAudio.isActive(conn)) "Wi-Fi UDP" else "BLE ${conn.transport.label.uppercase()}"
         if (!audio.running) {
-            return if (wifiAudio.isActive) "$mode 就绪" else "${conn.transport.label.uppercase()} · Wi-Fi 待探测"
+            return if (wifiAudio.isActive(conn)) "$mode 就绪" else "${conn.transport.label.uppercase()} · Wi-Fi 待探测"
         }
         val upTotal = audio.upFrames + audio.upLost
         val jitterMs = audio.upSpacing.jitterMs
@@ -295,7 +295,7 @@ class Hub(private val app: TetherApp) : ConnectionListener {
         // A client paired just now has no kind yet (iPhone or Android phone): it says so in its first sync.
         if (newlyPaired) kindPending.add(c) else holdLeFor(c)
         ext(c)
-        if (!c.transport.dry) wifiAudio.buildFreshOffer()?.let { c.send(it) }
+        if (!c.transport.dry) wifiAudio.buildFreshOffer(c)?.let { c.send(it) }
         // The reconnected owner of a call keeps its fast link from the start (no "balanced" before audio control re-picks it).
         LinkService.running?.peripheral?.tune(c.transport.address, high = audio.target === c || audio.announcedOwner() === c)
         audioCtl.execute { audio.reconcile() }
@@ -319,6 +319,7 @@ class Hub(private val app: TetherApp) : ConnectionListener {
 
     override fun onClosed(c: Connection) {
         kindPending.remove(c)
+        wifiAudio.removeClient(c)
         extLinks.remove(c)?.let(extensions::linkDown)
         lastClientSeen = SystemClock.elapsedRealtime()
         if (conns.remove(c)) {
@@ -1641,7 +1642,7 @@ class Hub(private val app: TetherApp) : ConnectionListener {
                         val sq = seq++ and 0xffff
                         sentAt[sq and 1023] = t0
                         val encoded = AudioFrame(kk.id, sq, f).encoded()
-                        if (!wifiAudio.sendAudio(encoded)) cc.sendAudio(encoded)
+                        if (!wifiAudio.sendAudio(cc, encoded)) cc.sendAudio(encoded)
                     }
                 }
             }

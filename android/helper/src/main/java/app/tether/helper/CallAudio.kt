@@ -694,7 +694,7 @@ object CallAudio {
      */
     enum class Silence(val vendorMicKeys: Boolean, val voiceStream: Boolean, val blindSafe: Boolean, val telecomMuteKillsUplink: Boolean) {
         SAMSUNG(true, false, true, false), SAMSUNG_QUALCOMM(false, false, false, true), QUALCOMM(false, false, false, true),
-        MEDIATEK(true, false, false, true), OTHER(false, false, false, false)
+        MEDIATEK(true, false, false, true), UNISOC(true, false, false, true), OTHER(false, false, false, false)
     }
 
     /** A rooted Qualcomm phone that switches its microphones off in the codec ([CodecMic]; decided at helper start). */
@@ -716,6 +716,7 @@ object CallAudio {
         if (manufacturer.equals("samsung", ignoreCase = true)) return if (qualcomm) Silence.SAMSUNG_QUALCOMM else Silence.SAMSUNG
         return when {
             s.contains("mediatek") || p.startsWith("mt") || h.startsWith("mt") -> Silence.MEDIATEK
+            s.contains("spreadtrum") || s.contains("unisoc") || p.startsWith("ums") || p.startsWith("sc") || h.startsWith("ums") || h.startsWith("sp") -> Silence.UNISOC
             qualcomm -> Silence.QUALCOMM
             else -> Silence.OTHER
         }
@@ -772,6 +773,12 @@ object CallAudio {
                     if (!muted) VendorKeys.cleared()
                     Local("mediatek dl=$v ul=$m", true)
                 }
+                Silence.UNISOC -> {
+                    VendorKeys.written(muted)
+                    localKeys(mode, muted, mic).forEach { am.setParameters(it) }
+                    if (!muted) VendorKeys.cleared()
+                    Local("unisoc ul=${if (muted && mic) "on" else "off"} (voice stream kept for intercept)", true)
+                }
                 Silence.SAMSUNG_QUALCOMM -> {
                     // Not Samsung's call keys (#13): the Qualcomm HAL's Rx device mute, and no stream mute (see Silence).
                     if (streamMuted || am.isStreamMute(AudioManager.STREAM_VOICE_CALL)) muteVoiceStream(false)
@@ -816,7 +823,11 @@ object CallAudio {
             } else null
             if (on) VendorKeys.written(true)
             am.setParameters(key)
-            if (silence == Silence.MEDIATEK) "mediatek ul=$m" else "samsung tx=$m"
+            when (silence) {
+                Silence.MEDIATEK -> "mediatek ul=$m"
+                Silence.UNISOC -> "unisoc ul=${if (on) "on" else "off"}"
+                else -> "samsung tx=$m"
+            }
         } catch (t: Throwable) {
             errors.put("mic mute ${describe(t)}"); null
         }
@@ -833,6 +844,10 @@ object CallAudio {
         return when (silence) {
             Silence.SAMSUNG -> listOf("l_voice_rx_control_mode=$v", "l_voice_tx_control_mode=$m")
             Silence.MEDIATEK -> listOf("Set_SpeechCall_DL_Mute=$v", "Set_SpeechCall_UL_Mute=$m")
+            Silence.UNISOC -> listOf(
+                "voice_dl_mute_switch=off",
+                "voice_ul_mute_switch=${if (muted && mic) "on" else "off"}"
+            )
             Silence.SAMSUNG_QUALCOMM -> listOf(rxDeviceMute(muted))
             Silence.QUALCOMM, Silence.OTHER -> emptyList()
         }
@@ -851,6 +866,7 @@ object CallAudio {
         return when (silence) {
             Silence.SAMSUNG -> "l_voice_tx_control_mode=$m"
             Silence.MEDIATEK -> "Set_SpeechCall_UL_Mute=$m"
+            Silence.UNISOC -> "voice_ul_mute_switch=${if (on) "on" else "off"}"
             else -> null
         }
     }
@@ -861,6 +877,7 @@ object CallAudio {
      */
     fun restoreKeys(silence: Silence): List<String> = when (silence) {
         Silence.MEDIATEK -> listOf("Set_SpeechCall_DL_Mute=0", "Set_SpeechCall_UL_Mute=0")
+        Silence.UNISOC -> listOf("voice_dl_mute_switch=off", "voice_ul_mute_switch=off")
         else -> listOf("l_voice_rx_control_mode=0", "l_voice_tx_control_mode=0")
     }
 
