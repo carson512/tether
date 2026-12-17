@@ -75,6 +75,10 @@ final class WifiControlLink: ObservableObject {
     private var awaitingFinish = false
     private var nextId = 1
     private var keepalive: DispatchSourceTimer?
+    private var lastTarget: NWEndpoint?
+    private var manualDisconnect = false
+    private var reconnectTimer: DispatchSourceTimer?
+    private var reconnectAttempts = 0
 
     private lazy var wifiAudio: WifiAudioTransport = WifiAudioTransport(
         queue: queue,
@@ -116,60 +120,75 @@ final class WifiControlLink: ObservableObject {
 
     func connect(endpoint: NWEndpoint, pairingCode: String? = nil) {
         queue.async { [self] in
-            self.disconnectNow(reason: "reconnecting")
-            let parsed = pairingCode.flatMap { PairingCode.parse($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            let peerStatic: Data
-            let token: Data?
-            if let parsed {
-                peerStatic = parsed.peripheralKey
-                token = parsed.token
-                self.pendingPairKey = parsed.peripheralKey
-                self.store.peerName = parsed.deviceName
-            } else if let saved = self.store.peerKey {
-                peerStatic = saved
-                token = nil
-                self.pendingPairKey = nil
-            } else {
-                self.setStatus("Need pairing code (tether1:...) for first connection", connected: false)
-                return
-            }
-
-            let tcp = NWProtocolTCP.Options()
-            tcp.noDelay = true
-            let params = NWParameters(tls: nil, tcp: tcp)
-            let c = NWConnection(to: endpoint, using: params)
-            self.conn = c
-            self.reader = RecordReader()
-            self.handshake = CentralHandshake(staticKey: self.store.staticKey(), peerStatic: peerStatic, token: token)
-            self.awaitingFinish = false
-            self.setStatus("Connecting...", connected: false)
-
-            c.stateUpdateHandler = { [weak self] st in
-                guard let self, self.conn === c else { return }
-                switch st {
-                case .ready:
-                    self.setStatus("Handshaking...", connected: false)
-                    if let hello = self.handshake?.hello().encoded() {
-                        c.send(content: hello, completion: .contentProcessed { _ in })
-                    }
-                    self.receiveLoop(on: c)
-                case .failed(let err):
-                    self.disconnectNow(reason: "failed: \(err.localizedDescription)")
-                case .cancelled:
-                    break
-                default:
-                    break
-                }
-            }
-            c.start(queue: self.queue)
+            self.manualDisconnect = false
+            self.reconnectAttempts = 0
+            self.cancelReconnect()
+            self.lastTarget = endpoint
+            self.startConnection(to: endpoint, pairingCode: pairingCode)
         }
     }
 
-    func disconnect() {
-        queue.async { self.disconnectNow(reason: "disconnected") }
+    private func startConnection(to endpoint: NWEndpoint, pairingCode: String?) {
+        disconnectNow(reason: "reconnecting", allowReconnect: false)
+        let parsed = pairingCode.flatMap { PairingCode.parse($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let peerStatic: Data
+        let token: Data?
+        if let parsed {
+            peerStatic = parsed.peripheralKey
+            token = parsed.token
+            pendingPairKey = parsed.peripheralKey
+            store.peerName = parsed.deviceName
+        } else if let saved = store.peerKey {
+            peerStatic = saved
+            token = nil
+            pendingPairKey = nil
+        } else {
+            setStatus("Need pairing code (tether1:...) for first connection", connected: false)
+            return
+        }
+
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
+        let c = NWConnection(to: endpoint, using: params)
+        conn = c
+        reader = RecordReader()
+        handshake = CentralHandshake(staticKey: store.staticKey(), peerStatic: peerStatic, token: token)
+        awaitingFinish = false
+        setStatus("Connecting...", connected: false)
+
+        c.stateUpdateHandler = { [weak self] st in
+            guard let self, self.conn === c else { return }
+            switch st {
+            case .ready:
+                self.setStatus("Handshaking...", connected: false)
+                if let hello = self.handshake?.hello().encoded() {
+                    c.send(content: hello, completion: .contentProcessed { _ in })
+                }
+                self.receiveLoop(on: c)
+            case .waiting(let err):
+                self.disconnectNow(reason: "waiting: \(err.localizedDescription)", allowReconnect: true)
+            case .failed(let err):
+                self.disconnectNow(reason: "failed: \(err.localizedDescription)", allowReconnect: true)
+            case .cancelled:
+                break
+            default:
+                break
+            }
+        }
+        c.start(queue: queue)
     }
 
-    private func disconnectNow(reason: String) {
+    func disconnect() {
+        queue.async { [self] in
+            self.manualDisconnect = true
+            self.reconnectAttempts = 0
+            self.cancelReconnect()
+            self.disconnectNow(reason: "disconnected", allowReconnect: false)
+        }
+    }
+
+    private func disconnectNow(reason: String, allowReconnect: Bool = true) {
         keepalive?.cancel()
         keepalive = nil
         wifiAudio.stop()
@@ -181,7 +200,35 @@ final class WifiControlLink: ObservableObject {
         awaitingFinish = false
         reader = RecordReader()
         setStatus(reason, connected: false)
-        DispatchQueue.main.async { self.wifiAudioActive = false }
+        DispatchQueue.main.async {
+            self.wifiAudioActive = false
+            self.wifiAudioRttMs = nil
+        }
+        if allowReconnect && !manualDisconnect && lastTarget != nil && store.peerKey != nil {
+            scheduleReconnect()
+        }
+    }
+
+    private func cancelReconnect() {
+        reconnectTimer?.cancel()
+        reconnectTimer = nil
+    }
+
+    private func scheduleReconnect() {
+        cancelReconnect()
+        guard let target = lastTarget else { return }
+        let delay = min(15.0, pow(2.0, Double(min(reconnectAttempts, 4))))
+        reconnectAttempts += 1
+        setStatus("Reconnecting in \(Int(delay))s...", connected: false)
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + delay)
+        t.setEventHandler { [weak self] in
+            guard let self, !self.manualDisconnect, self.conn == nil else { return }
+            self.reconnectTimer = nil
+            self.startConnection(to: target, pairingCode: nil)
+        }
+        reconnectTimer = t
+        t.resume()
     }
 
     func setCallActive(_ active: Bool) {
@@ -265,6 +312,8 @@ final class WifiControlLink: ObservableObject {
             }
             handshake = nil
             awaitingFinish = false
+            reconnectAttempts = 0
+            cancelReconnect()
             setStatus("Connected (Wi-Fi TCP)", connected: true)
             startKeepalive()
             struct SyncBody: Encodable {
