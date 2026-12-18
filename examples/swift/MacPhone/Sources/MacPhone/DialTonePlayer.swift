@@ -78,7 +78,6 @@ final class DialTonePlayer {
         timer?.cancel()
         if shouldStop {
             player.stop()
-            player.play()
         }
     }
 
@@ -92,7 +91,6 @@ final class DialTonePlayer {
         timer?.cancel()
         if shouldStop {
             player.stop()
-            player.play()
         }
     }
 
@@ -118,13 +116,15 @@ final class DialTonePlayer {
     private func ensureEngine() -> Bool {
         if engineReady {
             if !engine.isRunning { try? engine.start() }
+            guard engine.isRunning, player.engine === engine else { return false }
             if !player.isPlaying { player.play() }
-            return engine.isRunning
+            return true
         }
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: format)
         do {
             try engine.start()
+            guard engine.isRunning else { return false }
             player.play()
             engineReady = true
             return true

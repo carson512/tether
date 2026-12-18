@@ -142,6 +142,7 @@ final class CallController: NSObject {
     private var speakerWanted = false
     /// CallKit has activated the call's audio session (didActivate until didDeactivate).
     private(set) var audioSessionActive = false
+    private var sessionFallbackTask: Task<Void, Never>?
     /// Calls ended from our own call screen: CallKit's end action that follows must not act twice.
     private var endedHere = Set<UUID>()
     /// Android phone call ids hung up here: late updates for them must not bring the call back (TetherCore, tested).
@@ -396,6 +397,7 @@ final class CallController: NSObject {
                 UINotificationFeedbackGenerator().notificationOccurred(.success)   // follows the system's haptics setting
             }
             if c.isIncoming && prev == "ringing" && !answeredHere.contains(uuid) { mirrorAnswer(uuid) }
+            if !audioSessionActive { scheduleSessionFallback(for: c.cid) }
             if prev == "holding" && holdRequested.remove(uuid) == nil { run(CXSetHeldCallAction(call: uuid, onHold: false), mirrored: true) }
         case "holding":
             // Held on the Android phone (e.g. a second call answered there): CallKit must know, or its buttons act on the wrong call.
@@ -502,6 +504,8 @@ final class CallController: NSObject {
             if model.callScreen == nil { model.showCallScreen = false; if flash { model.flash(String(localized: "Call ended")) } }
         }
         if !hasCalls && toneCall == nil {
+            sessionFallbackTask?.cancel()
+            sessionFallbackTask = nil
             model.audio.stop()
             speakerWanted = false
             lastLoggedRoute = nil
@@ -753,10 +757,27 @@ extension CallController {
     /// engine starts (on the audio queue, after this): it is built on the final route, instead of the override racing
     /// the engine start and its configuration change.
     func sessionDidActivate() {
+        sessionFallbackTask?.cancel()
+        sessionFallbackTask = nil
         LinkJournal.shared.add("audio session activated")
         audioSessionActive = true
         applySpeaker()   // a speaker choice made while connecting; a headset or car keeps the call
         model.audio.sessionActivated()
+    }
+
+    private func scheduleSessionFallback(for cid: String) {
+        guard sessionFallbackTask == nil else { return }
+        sessionFallbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self, !Task.isCancelled, !self.audioSessionActive,
+                  let uuid = self.uuids[cid], self.info[uuid]?.state == "active" else { return }
+            self.sessionFallbackTask = nil
+            CallAudio.configureSession()
+            do { try AVAudioSession.sharedInstance().setActive(true) }
+            catch { LinkJournal.shared.add("audio session fallback setActive failed: \(error.localizedDescription)") }
+            LinkJournal.shared.add("audio session fallback activated (CallKit did not call didActivate)")
+            self.sessionDidActivate()
+        }
     }
 
     func sessionDidDeactivate() {
