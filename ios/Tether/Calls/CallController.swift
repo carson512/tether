@@ -389,6 +389,7 @@ final class CallController: NSObject {
         switch c.state {
         case "dialing", "connecting":
             reportOutgoingProgress(uuid)
+            if !audioSessionActive { scheduleSessionFallback(for: c.cid) }
         case "active":
             reportOutgoingProgress(uuid)
             if AnswerCue.shouldFire(placedHere: placedHere.contains(uuid), previous: prev, state: c.state,
@@ -770,7 +771,8 @@ extension CallController {
         sessionFallbackTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(1))
             guard let self, !Task.isCancelled, !self.audioSessionActive,
-                  let uuid = self.uuids[cid], self.info[uuid]?.state == "active" else { return }
+                  let uuid = self.uuids[cid],
+                  let st = self.info[uuid]?.state, st == "dialing" || st == "active" else { return }
             self.sessionFallbackTask = nil
             CallAudio.configureSession()
             do { try AVAudioSession.sharedInstance().setActive(true) }
