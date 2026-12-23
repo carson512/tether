@@ -58,6 +58,7 @@ class WifiAudioChannel(
 
     @Volatile private var closed = false
     @Volatile private var lastIps: List<String> = emptyList()
+    @Volatile private var lastDropLogAt = 0L
 
     val port: Int get() = socket?.localPort ?: 0
     val isActive: Boolean
@@ -158,10 +159,12 @@ class WifiAudioChannel(
                 if (kind != Kind.SEALED) continue
                 val body = buf.copyOfRange(3, len)
                 val rec = Record(kind, body)
+                var matched = false
                 for (slot in slots.values) {
                     val s = slot.session ?: continue
                     val opened = s.openLenient(rec)
                     if (opened is SecureSession.Opened.Ok) {
+                        matched = true
                         val sender = packet.socketAddress
                         if (slot.peerAddress != sender) {
                             Log.i(TAG, "wifi audio peer active: $sender")
@@ -173,6 +176,13 @@ class WifiAudioChannel(
                             CH_PROBE -> sendProbePong(ds, s, sender, opened.payload)
                         }
                         break
+                    }
+                }
+                if (!matched) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastDropLogAt >= 5_000L) {
+                        lastDropLogAt = now
+                        Log.w(TAG, "wifi audio rx dropped pkt len=$len from=${packet.socketAddress} slots=${slots.size}")
                     }
                 }
             } catch (_: IOException) {

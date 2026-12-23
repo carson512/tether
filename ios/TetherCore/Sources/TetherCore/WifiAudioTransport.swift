@@ -40,6 +40,7 @@ public final class WifiAudioTransport: @unchecked Sendable {
     private var lastOfferKey = ""
     private var lastRxAt = Date.distantPast
     private var lastTxAt = Date.distantPast
+    private var probeStartedAt = Date.distantPast
     private var keepalive: DispatchSourceTimer?
     private let idleSleep: Bool
     private var callActive: Bool
@@ -175,6 +176,7 @@ public final class WifiAudioTransport: @unchecked Sendable {
     private func startProbes() {
         cancelConnections()
         lastRxAt = .distantPast
+        probeStartedAt = Date()
         guard offerPort > 0, let nwPort = NWEndpoint.Port(rawValue: offerPort) else { return }
         for ip in offerIps {
             let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: .udp)
@@ -183,6 +185,8 @@ public final class WifiAudioTransport: @unchecked Sendable {
                 switch st {
                 case .ready:
                     self.sendProbe(over: conn)
+                case .waiting(let err):
+                    self.log("wifi audio probe \(ip) waiting: \(err)")
                 case .failed(let err):
                     self.log("wifi audio probe \(ip) failed: \(err)")
                 default:
@@ -302,8 +306,13 @@ public final class WifiAudioTransport: @unchecked Sendable {
                     self.startProbes()
                 }
             } else if !self.probes.isEmpty {
-                for p in self.probes where p.state == .ready {
-                    self.sendProbe(over: p)
+                if Date().timeIntervalSince(self.probeStartedAt) >= Self.activeTimeout {
+                    self.log("wifi audio probe stalled, restarting probes")
+                    self.startProbes()
+                } else {
+                    for p in self.probes where p.state == .ready {
+                        self.sendProbe(over: p)
+                    }
                 }
             }
         }

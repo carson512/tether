@@ -1649,6 +1649,7 @@ class Hub(private val app: TetherApp) : ConnectionListener {
             quietLocalEarpiece(true) // before the helper starts, so the saved level is the user's
             startHelper(k.rate, uplinkPreference.preferred.wire)
             c.sendUrgent(startMessage(k))
+            if (!c.transport.dry && !wifiAudio.isActive(c)) wifiAudio.buildFreshOffer(c)?.let { c.sendUrgent(it) }
             muteLocalMic(true)
             LinkService.running?.peripheral?.tune(c.transport.address, high = true)
             Log.i(TAG, "call audio started: ${k.name} @ ${k.rate} to ${c.name}")
@@ -1683,6 +1684,7 @@ class Hub(private val app: TetherApp) : ConnectionListener {
             // The same phone back on a new link keeps its fast interval: no slow-down request in between (issue #13).
             old?.takeIf { it.transport.address != c.transport.address }?.let { LinkService.running?.peripheral?.tune(it.transport.address, high = false) }
             c.sendUrgent(startMessage(k))
+            if (!c.transport.dry && !wifiAudio.isActive(c)) wifiAudio.buildFreshOffer(c)?.let { c.sendUrgent(it) }
             uplinkTold = null   // the new audio.start: the client assumes on again
             tellUplink()
             LinkService.running?.peripheral?.tune(c.transport.address, high = true)
