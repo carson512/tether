@@ -156,9 +156,11 @@ struct InCallView: View {
                 .accessibilityIdentifier("incall.mute")
             }
             GridRow {
-                RoundControl(icon: "person.badge.plus", label: "Add", on: false) {}
-                    .disabled(true).opacity(0.4)
-                    .accessibilityIdentifier("incall.add")
+                RoundControl(icon: "laptopcomputer.and.iphone", label: "Switch", on: false) {
+                    model.calls.handoff(call.uuid)
+                }
+                .disabled(call.state != "active" && call.state != "holding")
+                .accessibilityIdentifier("incall.switch")
                 RoundControl(icon: "circle.grid.3x3.fill", label: "Keypad", on: false) { keypad = true }
                     .accessibilityIdentifier("incall.keypad")
                 RoundControl(icon: "person.crop.circle", label: "Contacts", on: false) {

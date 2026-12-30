@@ -486,6 +486,12 @@ final class CallController: NSObject {
         model.send(MsgType.callTake, CallRef(cid: cid))
     }
 
+    /// "Switch device": ask the Android phone to hand this call's audio over to another live client (e.g. Mac).
+    func handoff(_ uuid: UUID) {
+        guard let cid = cids[uuid] else { return }
+        model.send(MsgType.callHandoff, CallRef(cid: cid))
+    }
+
     private func bind(_ cid: String, _ uuid: UUID) {
         uuids[cid] = uuid
         cids[uuid] = cid

@@ -16,7 +16,7 @@ object TestGuards {
     fun fakeCallAllowed(linkedKinds: Collection<String>, allow: String?) = "iphone" !in linkedKinds || allow == "iphone"
 
     /** Messages a test client may send only for calls on the test line. */
-    val callControls = setOf(T.CALL_ANSWER, T.CALL_TAKE, T.CALL_REJECT, T.CALL_END, T.CALL_HOLD, T.CALL_DTMF, T.SELFTEST)
+    val callControls = setOf(T.CALL_ANSWER, T.CALL_TAKE, T.CALL_HANDOFF, T.CALL_REJECT, T.CALL_END, T.CALL_HOLD, T.CALL_DTMF, T.SELFTEST)
 
     /**
      * Whether message [t] from a client may go ahead. A dry (test) client may touch only calls on the test line;
@@ -27,7 +27,7 @@ object TestGuards {
         if (!dry || t !in callControls) return true
         val allTest = activeAreTest.isNotEmpty() && activeAreTest.all { it }
         return when (t) {
-            T.CALL_TAKE, T.SELFTEST -> allTest
+            T.CALL_TAKE, T.CALL_HANDOFF, T.SELFTEST -> allTest
             T.CALL_ANSWER -> allTest && cidIsTest
             else -> cidIsTest
         }

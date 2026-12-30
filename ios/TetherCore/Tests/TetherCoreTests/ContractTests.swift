@@ -21,7 +21,7 @@ final class ContractTests: XCTestCase {
         "contacts.batch": c(ContactsBatch.self), "contact.add": c(ContactAdd.self), "contact.update": c(ContactUpdate.self),
         "contact.star": c(ContactStar.self), "contact.result": c(ContactResult.self),
         "calls.batch": c(CallsBatch.self), "call.state": c(CallInfo.self), "call.list": c(CallList.self),
-        "call.answer": c(CallRef.self), "call.reject": c(CallRef.self), "call.end": c(CallRef.self), "call.take": c(CallRef.self),
+        "call.answer": c(CallRef.self), "call.reject": c(CallRef.self), "call.end": c(CallRef.self), "call.take": c(CallRef.self), "call.handoff": c(CallRef.self),
         "call.hold": c(CallHold.self), "call.mute": c(CallMute.self), "call.dtmf": c(CallDtmf.self),
         "call.dial": c(CallDial.self), "call.dialed": c(OkResult.self),
         "audio.start": c(AudioStart.self), "audio.stop": c(Empty.self), "audio.stats": c(AudioStats.self), "audio.set": c(AudioSet.self), "audio.uplink": c(AudioUplink.self),

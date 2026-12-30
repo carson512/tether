@@ -116,6 +116,12 @@ final class MacPhoneModel: ObservableObject {
         link.send(MsgType.callTake, Empty())
     }
 
+    func handoffAudio(_ cid: String) {
+        struct CidBody: Encodable { let cid: String }
+        link.send(MsgType.callHandoff, CidBody(cid: cid))
+        appendLog("[call] requested handoff to iPhone")
+    }
+
     func toggleMute() {
         muted.toggle()
         audio.setMuted(muted)
@@ -162,7 +168,9 @@ final class MacPhoneModel: ObservableObject {
                     } else {
                         clearIncomingAlert(cid: item.cid)
                     }
-                    if item.dir == "out" && (item.state == "dialing" || item.state == "connecting") {
+                    if item.elsewhere {
+                        tonePlayer.stopRingback()
+                    } else if item.dir == "out" && (item.state == "dialing" || item.state == "connecting") {
                         tonePlayer.startRingback()
                     } else if item.state == "active" {
                         tonePlayer.stopRingback()
@@ -414,7 +422,10 @@ struct ContentView: View {
                                         Button("Decline") { model.reject(c.cid) }
                                     } else {
                                         if c.elsewhere {
-                                            Button("Take Audio") { model.takeAudio() }
+                                            Button("切到 Mac") { model.takeAudio() }
+                                                .buttonStyle(.borderedProminent)
+                                        } else {
+                                            Button("切到 iPhone") { model.handoffAudio(c.cid) }
                                         }
                                         Button(model.muted ? "Unmute" : "Mute") { model.toggleMute() }
                                         Button("Hang Up") { model.end(c.cid) }

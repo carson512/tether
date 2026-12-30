@@ -420,6 +420,8 @@ class Hub(private val app: TetherApp) : ConnectionListener {
             T.CALL_ANSWER -> { audio.claim(c); CallRegistry.answer(m.b.optString("cid")) }
             // "Move the call here": call audio switches to this client.
             T.CALL_TAKE -> audio.claim(c)
+            // "Switch to the other device": hand call audio over to another live linked client (e.g. Mac <-> iPhone).
+            T.CALL_HANDOFF -> audio.handoff(c)
             T.CALL_REJECT -> CallRegistry.reject(m.b.optString("cid"))
             T.CALL_END -> CallRegistry.end(m.b.optString("cid"))
             T.CALL_HOLD -> CallRegistry.hold(m.b.optString("cid"), m.b.optBoolean("on"))
@@ -1500,6 +1502,17 @@ class Hub(private val app: TetherApp) : ConnectionListener {
             c.lastAction = SystemClock.elapsedRealtime()
             lock.lock(); try { givenBack = false; owner = c; claimedKey = keyOf(c); claimedAt = c.lastAction } finally { lock.unlock() }
             audioCtl.execute { reconcile() }
+        }
+
+        /** Hands the call's audio from [from] over to another live linked client (Mac <-> iPhone). */
+        fun handoff(from: Connection) {
+            val other = liveClients().firstOrNull { it !== from && it.isUp }
+            if (other == null) {
+                Log.i(TAG, "call.handoff from ${from.name}: no other live client")
+                return
+            }
+            LinkLog.add("call audio: switched from ${from.name} to ${other.name}")
+            claim(other)
         }
 
         /**

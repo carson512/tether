@@ -42,7 +42,7 @@ public enum MsgType {
     public static let callsBatch = "calls.batch", callState = "call.state", callList = "call.list"
     public static let callAnswer = "call.answer", callReject = "call.reject", callEnd = "call.end"
     public static let callHold = "call.hold", callMute = "call.mute", callDtmf = "call.dtmf"
-    public static let callDial = "call.dial", callDialed = "call.dialed", callTake = "call.take"
+    public static let callDial = "call.dial", callDialed = "call.dialed", callTake = "call.take", callHandoff = "call.handoff"
     public static let audioStart = "audio.start", audioStop = "audio.stop", audioStats = "audio.stats", audioSet = "audio.set"
     public static let audioUplink = "audio.uplink"
     public static let selftest = "selftest", selftestResult = "selftest.result"

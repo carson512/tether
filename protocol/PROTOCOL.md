@@ -234,6 +234,7 @@ numbers are as stored on the Android phone.
 | `call.dtmf` | C→P | `{cid, d}` (`0-9 * #`) |
 | `call.dial` | C→P | `{num, sub?}` → `call.dialed` `{ok, err?}` |
 | `call.take` | C→P | `{cid}`: move the call's audio to this client (see §5.1) |
+| `call.handoff` | C→P | `{cid}`: hand the call's audio over to another live linked client |
 | `audio.start` | P→C | `{codec: "opus"\|"pcmu", rate, ms, up, bitrate?}` (`bitrate`: what the Android phone encodes at; the client uses it for the uplink) |
 | `audio.stop` | P→C | `{}` |
 | `audio.uplink` | P→C | `{on}`: whether the Android phone puts the client's voice into the current call. Sent to the client that has the audio once the call's audio paths are open, only when it differs from what the client assumes (`on: true` after every `audio.start`), and again when it changes (another inject method opened, or audio moved to another client). `on: false`: no inject method opened, the phone's own microphone carries the call; the client sends no audio frames until `on: true` or the next `audio.start`, so the Bluetooth link carries only the downlink. Optional (builds after 1.3.2); clients without it keep sending, and the phone drops the frames |
