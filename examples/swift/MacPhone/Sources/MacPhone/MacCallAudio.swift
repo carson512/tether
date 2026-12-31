@@ -31,6 +31,8 @@ final class MacCallAudio {
     private var downFramesReceived = 0
     private var txFramesSent = 0
     private var prebuffered = false
+    private var uplinkTimer: DispatchSourceTimer?
+    private var configObserver: NSObjectProtocol?
     private var onUplinkFrame: ((AudioFrame) -> Void)?
     var onLog: ((String) -> Void)?
 
@@ -81,6 +83,78 @@ final class MacCallAudio {
         if !buildAndStartEngine(sampleRate: sampleRate, useVPIO: useVPIO) && useVPIO {
             onLog?("[audio] VPIO start failed, retrying without VPIO...")
             _ = buildAndStartEngine(sampleRate: sampleRate, useVPIO: false)
+        }
+        startUplinkPacer()
+    }
+
+    /// Sends one 20 ms Opus frame at a steady pace instead of bursting whatever AVAudioEngine.installTap delivers.
+    private func startUplinkPacer() {
+        uplinkTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
+        timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20), leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in
+            self?.drainOneUplinkFrame()
+        }
+        timer.resume()
+        uplinkTimer = timer
+    }
+
+    private func drainOneUplinkFrame() {
+        let frameSamples = 320 // 20 ms at 16 kHz
+        lock.lock()
+        guard running, let enc = encoder, let send = onUplinkFrame else {
+            lock.unlock()
+            return
+        }
+        // Keep latency bounded if the OS tap paused or delivered a huge batch.
+        let maxSamples = frameSamples * 10
+        if captureBuf.count > maxSamples {
+            captureBuf.removeFirst(captureBuf.count - frameSamples * 5)
+        }
+        guard captureBuf.count >= frameSamples else {
+            lock.unlock()
+            return
+        }
+        let chunk = Array(captureBuf.prefix(frameSamples))
+        captureBuf.removeFirst(frameSamples)
+        let encoded = enc.encode(chunk)
+        guard !encoded.isEmpty else {
+            lock.unlock()
+            return
+        }
+        let sq = upSeq
+        upSeq &+= 1
+        txFramesSent += 1
+        let frame = AudioFrame(codec: .opus, seq: sq, payload: encoded)
+        lock.unlock()
+        send(frame)
+    }
+
+    private func rebuildEngineForConfigChange() {
+        lock.lock()
+        guard running else {
+            lock.unlock()
+            return
+        }
+        let rate = sampleRateHz
+        let oldEng = engine
+        engine = nil
+        sourceNode = nil
+        converter = nil
+        lock.unlock()
+
+        if let oldEng {
+            if let obs = configObserver {
+                NotificationCenter.default.removeObserver(obs)
+                configObserver = nil
+            }
+            oldEng.inputNode.removeTap(onBus: 0)
+            oldEng.stop()
+        }
+        onLog?("[audio] audio device changed, rebuilding engine...")
+        let useVPIO = !isBluetoothAudioDevice()
+        if !buildAndStartEngine(sampleRate: rate, useVPIO: useVPIO) && useVPIO {
+            _ = buildAndStartEngine(sampleRate: rate, useVPIO: false)
         }
     }
 
@@ -155,6 +229,16 @@ final class MacCallAudio {
             self.engine = eng
             self.sourceNode = src
             lock.unlock()
+            if let obs = configObserver {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            configObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: eng,
+                queue: .main
+            ) { [weak self] _ in
+                self?.rebuildEngineForConfigChange()
+            }
             onLog?("[audio] engine started (vpio=\(useVPIO), in=\(Int(inFormat.sampleRate))Hz/\(inFormat.channelCount)ch)")
             return true
         } catch {
@@ -166,6 +250,12 @@ final class MacCallAudio {
     }
 
     func stop() {
+        uplinkTimer?.cancel()
+        uplinkTimer = nil
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configObserver = nil
+        }
         lock.lock()
         running = false
         let eng = engine
@@ -225,7 +315,7 @@ final class MacCallAudio {
 
     private func handleMicBuffer(_ buffer: AVAudioPCMBuffer, targetFormat: AVAudioFormat) {
         lock.lock()
-        guard running, let enc = encoder, let send = onUplinkFrame else {
+        guard running else {
             lock.unlock()
             return
         }
@@ -238,11 +328,11 @@ final class MacCallAudio {
             pcmBuffer = buffer
         } else if let conv {
             let ratio = targetFormat.sampleRate / buffer.format.sampleRate
-            let cap = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
+            let cap = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 64)
             guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: cap) else { return }
             var err: NSError?
             var consumed = false
-            conv.reset()
+            // Keep converter state across callbacks so resampling does not drop samples every tap.
             conv.convert(to: outBuf, error: &err) { _, outStatus in
                 if consumed {
                     outStatus.pointee = .noDataNow
@@ -260,7 +350,7 @@ final class MacCallAudio {
 
         guard let floatPtr = pcmBuffer.floatChannelData?[0] else { return }
         let count = Int(pcmBuffer.frameLength)
-        let frameSamples = 320 // 20 ms at 16 kHz
+        guard count > 0 else { return }
 
         lock.lock()
         if muted {
@@ -271,20 +361,6 @@ final class MacCallAudio {
                 captureBuf.append(Int16(clamped * 32767.0))
             }
         }
-        var toSend: [AudioFrame] = []
-        while captureBuf.count >= frameSamples {
-            let chunk = Array(captureBuf.prefix(frameSamples))
-            captureBuf.removeFirst(frameSamples)
-            let encoded = enc.encode(chunk)
-            if !encoded.isEmpty {
-                let sq = upSeq
-                upSeq &+= 1
-                txFramesSent += 1
-                toSend.append(AudioFrame(codec: .opus, seq: sq, payload: encoded))
-            }
-        }
         lock.unlock()
-
-        for f in toSend { send(f) }
     }
 }
